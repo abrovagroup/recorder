@@ -11,6 +11,7 @@
 //                                  200 {"replaced":true} donahraná (Mac nahradí obsah téhož souboru),
 //                                  200 {"duplicate":true} tuhle verzi už má
 //   PATCH /v1/recordings/<uuid>  tělo {"title":"…"} → 200 {"ok":true,"file":…} přejmenuje soubor, 404 nezná ji
+//                                (totéž jako POST, HttpURLConnection v Androidu PATCH neumí)
 // Chyby: 400 špatný požadavek, 401 špatný klíč, 404, 411 chybí délka, 413 příliš velké,
 // 422 nesouhlasí kontrolní součet, 431 příliš dlouhá hlavička, 507 nejde zapsat.
 
@@ -401,7 +402,7 @@ final class Client {
             respond(200, ["ok": true, "name": computerName, "count": store.entries.count])
         case "PUT" where path.hasPrefix(prefix):
             beginUpload(head, id: String(path.dropFirst(prefix.count)), rest: rest)
-        case "PATCH" where path.hasPrefix(prefix):
+        case "PATCH" where path.hasPrefix(prefix), "POST" where path.hasPrefix(prefix):   // POST: Android neumí PATCH
             let id = String(path.dropFirst(prefix.count))
             readSmallBody(head, rest: rest) { [weak self] body in self?.rename(id: id, body: body) }
         default:

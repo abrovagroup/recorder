@@ -5,3 +5,9 @@ ios/build/
 ios/Generated/
 ios/Recorder.xcodeproj/
 *.ipa
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.p12

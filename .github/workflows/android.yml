@@ -1,0 +1,54 @@
+name: Android
+
+# Sestaví APK. Podepisuje se trvalým klíčem z GitHub secrets (ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD),
+# aby šly aktualizace instalovat přes starou verzi. Spojení s Macem (klíč, adresy) v APK není, aplikace ho dostane
+# odkazem ze stránky android/scripts/install-link.sh.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["android/**", ".github/workflows/android.yml"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Klíč pro podpis
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            echo "RECORDER_KEYSTORE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Chybí klíč, APK se podepíše ladicím klíčem (aktualizace přes starou verzi nepůjde)."
+          fi
+
+      - name: Sestavení
+        working-directory: android
+        env:
+          RECORDER_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace --warning-mode=summary
+
+      - name: Balíček
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk Recorder.apk
+          ls -la Recorder.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recorder-android
+          path: Recorder.apk
+          retention-days: 30

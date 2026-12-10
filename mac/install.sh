@@ -51,10 +51,12 @@ mkdir -p "build/Recorder Server.app/Contents/MacOS"
 swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos15.0" main.swift -o "build/Recorder Server.app/Contents/MacOS/recorder-server"
 cp Info.plist "build/Recorder Server.app/Contents/Info.plist"
 IDENT=$(security find-identity -v -p codesigning | awk '/Developer ID Application/ {print $2; exit}')
-if [ -n "$IDENT" ]; then
-  codesign --force --timestamp=none --identifier "$LABEL" --sign "$IDENT" "build/Recorder Server.app"
+# Podpis čeká na klíčenku; když je zamčená nebo se ptá a u Macu nikdo není, po minutě to vzdá.
+if [ -n "$IDENT" ] && perl -e 'alarm shift; exec @ARGV' 60 codesign --force --timestamp=none --identifier "$LABEL" --sign "$IDENT" "build/Recorder Server.app"; then
+  :
 else
-  echo "Upozornění: chybí certifikát Developer ID, podpis je dočasný (přístup ke složce Dokumenty bude po každé aktualizaci potřeba povolit znovu)."
+  echo "Upozornění: podpis certifikátem Developer ID se nepovedl (chybí, nebo klíčenka čeká na potvrzení u Macu)."
+  echo "Server je podepsaný dočasně. U Macu spusť mac/install.sh znovu."
   codesign --force --identifier "$LABEL" --sign - "build/Recorder Server.app"
 fi
 

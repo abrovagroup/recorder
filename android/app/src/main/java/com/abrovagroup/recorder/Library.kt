@@ -1,0 +1,160 @@
+package com.abrovagroup.recorder
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.time.Instant
+
+/** Jedna uložená nahrávka. Zvuk je `<id>.m4a`, popis `<id>.json` vedle něj (stejně jako v iPhonu). */
+data class Recording(
+    val id: String,
+    val created: Long,
+    val duration: Double,
+    val size: Long,
+    val sha256: String,
+    val title: String? = null,
+    val starred: Boolean = false,
+    /** Kontrolní součet verze, kterou má Mac. Jiný než [sha256] = tahle verze na Mac ještě nedorazila. */
+    val uploadedSha: String? = null,
+    /** Název, pod kterým ji má Mac. */
+    val remoteTitle: String? = null,
+    /** Jméno souboru na Macu. */
+    val remoteName: String? = null,
+) {
+    val needsUpload get() = uploadedSha != sha256
+    val needsRename get() = !needsUpload && (remoteTitle ?: "") != (title ?: "")
+    val needsSync get() = needsUpload || needsRename
+    val isOnMac get() = !needsUpload
+    val displayTitle get() = title ?: Fmt.time(created)
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("created", Instant.ofEpochMilli(created).toString())
+        put("duration", duration)
+        put("size", size)
+        put("sha256", sha256)
+        put("starred", starred)
+        title?.let { put("title", it) }
+        uploadedSha?.let { put("uploadedSHA", it) }
+        remoteTitle?.let { put("remoteTitle", it) }
+        remoteName?.let { put("remoteName", it) }
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject) = Recording(
+            id = o.getString("id"),
+            created = Instant.parse(o.getString("created")).toEpochMilli(),
+            duration = o.getDouble("duration"),
+            size = o.getLong("size"),
+            sha256 = o.getString("sha256"),
+            title = o.str("title"),
+            starred = o.optBoolean("starred", false),
+            uploadedSha = o.str("uploadedSHA"),
+            remoteTitle = o.str("remoteTitle"),
+            remoteName = o.str("remoteName"),
+        )
+    }
+}
+
+fun JSONObject.str(key: String): String? = if (has(key) && !isNull(key)) getString(key) else null
+
+/** Název bez mezer na krajích; prázdný = žádný. */
+fun String.cleanTitle(): String? = trim().take(120).ifEmpty { null }
+
+/** Nahrávky uložené v telefonu. Mění se z hlavního vlákna i z odesílání na pozadí, proto synchronized. */
+class Library(private val dir: File) {
+    private val _items = MutableStateFlow<List<Recording>>(emptyList())
+    val items: StateFlow<List<Recording>> = _items
+
+    init {
+        dir.mkdirs()
+        reload()
+    }
+
+    @Synchronized
+    fun reload() {
+        _items.value = dir.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { file ->
+            runCatching { Recording.fromJson(JSONObject(file.readText())) }.getOrNull()
+                ?.takeIf { audio(it.id).exists() }
+        }.sortedByDescending { it.created }
+    }
+
+    fun audio(id: String) = File(dir, "$id.m4a")
+    private fun meta(id: String) = File(dir, "$id.json")
+
+    operator fun get(id: String): Recording? = _items.value.firstOrNull { it.id == id }
+
+    /** Co je potřeba poslat na Mac, nejstarší první. */
+    val pending: List<Recording> get() = _items.value.filter { it.needsSync }.sortedBy { it.created }
+
+    /** Přidá nahrávku, jejíž zvuk už leží v [audio]. */
+    @Synchronized
+    fun add(recording: Recording) {
+        write(recording)
+        _items.value = (_items.value.filter { it.id != recording.id } + recording).sortedByDescending { it.created }
+    }
+
+    @Synchronized
+    fun update(id: String, change: (Recording) -> Recording): Recording? {
+        val current = get(id) ?: return null
+        val changed = change(current)
+        if (changed == current) return current
+        write(changed)
+        _items.value = _items.value.map { if (it.id == id) changed else it }
+        return changed
+    }
+
+    fun rename(id: String, title: String) = update(id) { it.copy(title = title.cleanTitle()) }
+    fun toggleStar(id: String) = update(id) { it.copy(starred = !it.starred) }
+
+    fun markUploaded(id: String, sha: String, title: String?, remoteName: String?) =
+        update(id) { it.copy(uploadedSha = sha, remoteTitle = title, remoteName = remoteName) }
+
+    fun markRenamed(id: String, title: String?, remoteName: String?) =
+        update(id) { it.copy(remoteTitle = title, remoteName = remoteName) }
+
+    /** Mac nahrávku nezná: pošle se znovu celá. */
+    fun forgetUpload(id: String) = update(id) { it.copy(uploadedSha = null) }
+
+    /** Nahradí zvuk nahrávky (donahrání). [newAudio] se přesune na místo původního souboru. */
+    @Synchronized
+    fun replaceAudio(id: String, newAudio: File, duration: Double, size: Long, sha: String) {
+        check(get(id) != null) { "Nahrávka zmizela." }
+        if (!newAudio.renameTo(audio(id))) {
+            newAudio.copyTo(audio(id), overwrite = true)
+            newAudio.delete()
+        }
+        update(id) { it.copy(duration = duration, size = size, sha256 = sha) }
+    }
+
+    @Synchronized
+    fun delete(id: String) {
+        meta(id).delete()
+        audio(id).delete()
+        _items.value = _items.value.filter { it.id != id }
+    }
+
+    private fun write(recording: Recording) {
+        val tmp = File(dir, "${recording.id}.json.tmp")
+        tmp.writeText(recording.toJson().toString(2))
+        if (!tmp.renameTo(meta(recording.id))) error("Popis nahrávky nejde uložit.")
+    }
+}
+
+/** SHA-256 souboru (hex) a jeho velikost. */
+fun sha256(file: File): Pair<String, Long> {
+    val digest = MessageDigest.getInstance("SHA-256")
+    var size = 0L
+    file.inputStream().use { input ->
+        val buffer = ByteArray(1 shl 20)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            digest.update(buffer, 0, n)
+            size += n
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) } to size
+}

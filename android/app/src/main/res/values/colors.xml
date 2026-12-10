@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#FF111113</color>
+    <color name="record">#FFF2483F</color>
+    <color name="text">#FFF2F2F3</color>
+</resources>
