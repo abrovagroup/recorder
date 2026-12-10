@@ -6,7 +6,11 @@
 //   GET /v1/ping                 → 200 {"ok":true,"name":…,"count":n}
 //   PUT /v1/recordings/<uuid>    tělo: zvuk m4a; hlavičky Content-Length, X-Recorder-SHA256 (hex),
 //                                X-Recorder-Created (ISO 8601), X-Recorder-Duration (s)
-//                                → 201 {"ok":true,"file":"2026-12-10 21.30.m4a"}, 200 pokud ji Mac už má
+//                                volitelně X-Recorder-Title (název, procentové kódování UTF-8)
+//                                → 201 {"ok":true,"file":"2026-12-10 21.30 Název.m4a"} nová,
+//                                  200 {"replaced":true} donahraná (Mac nahradí obsah téhož souboru),
+//                                  200 {"duplicate":true} tuhle verzi už má
+//   PATCH /v1/recordings/<uuid>  tělo {"title":"…"} → 200 {"ok":true,"file":…} přejmenuje soubor, 404 nezná ji
 // Chyby: 400 špatný požadavek, 401 špatný klíč, 404, 411 chybí délka, 413 příliš velké,
 // 422 nesouhlasí kontrolní součet, 431 příliš dlouhá hlavička, 507 nejde zapsat.
 
@@ -112,6 +116,7 @@ struct Entry: Codable {
     var created: Date
     var duration: Double
     var received: Date
+    var title: String?
 }
 
 /// Nahrávky ve složce a rejstřík (id z telefonu → soubor), aby opakované nahrání nevytvořilo kopii.
@@ -147,21 +152,81 @@ final class Store {
 
     func entry(for id: String) -> Entry? { entries[id] }
 
-    func commit(temp: URL, id: String, sha256: String, size: Int64, created: Date, duration: Double) throws -> Entry {
-        let fm = FileManager.default
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        let base = Store.nameFormatter.string(from: created)
+    /// Název z telefonu očištěný pro jméno souboru: bez lomítek, dvojteček a řídicích znaků, nejvýš 80 znaků.
+    static func cleanTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var text = ""
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) || "/\\:".unicodeScalars.contains(scalar) {
+                text.append(" ")
+            } else {
+                text.unicodeScalars.append(scalar)
+            }
+        }
+        text = text.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+        while text.hasPrefix(".") { text.removeFirst() }
+        text = String(text.prefix(80)).trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? nil : text
+    }
+
+    /// Volné jméno „2026-12-10 21.30 Název.m4a“ (případně „… (2).m4a“). Soubor `keeping` se nepočítá jako obsazený.
+    private func freeName(created: Date, title: String?, keeping current: String? = nil) -> String {
+        var base = Store.nameFormatter.string(from: created)
+        if let title = Store.cleanTitle(title) { base += " \(title)" }
         var name = "\(base).m4a"
         var n = 2
-        while fm.fileExists(atPath: folder.appendingPathComponent(name).path) {
+        while name != current, FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
             name = "\(base) (\(n)).m4a"
             n += 1
         }
-        let target = folder.appendingPathComponent(name)
-        try fm.moveItem(at: temp, to: target)
-        try? fm.setAttributes([.creationDate: created, .modificationDate: created, .posixPermissions: 0o644],
-                              ofItemAtPath: target.path)
-        let entry = Entry(file: name, sha256: sha256, size: size, created: created, duration: duration, received: Date())
+        return name
+    }
+
+    private func stamp(_ url: URL, created: Date) {
+        try? FileManager.default.setAttributes([.creationDate: created, .modificationDate: created, .posixPermissions: 0o644],
+                                               ofItemAtPath: url.path)
+    }
+
+    /// Uloží novou nahrávku, nebo nahradí obsah té, kterou už Mac má (donahraná v telefonu).
+    func commit(temp: URL, id: String, sha256: String, size: Int64, created: Date, duration: Double,
+                title: String?) throws -> (entry: Entry, replaced: Bool) {
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        var replaced = false
+        let name: String
+        if let old = entries[id], fm.fileExists(atPath: folder.appendingPathComponent(old.file).path) {
+            name = freeName(created: created, title: title, keeping: old.file)
+            let oldURL = folder.appendingPathComponent(old.file)
+            _ = try fm.replaceItemAt(oldURL, withItemAt: temp)
+            if name != old.file { try fm.moveItem(at: oldURL, to: folder.appendingPathComponent(name)) }
+            replaced = true
+        } else {
+            // Nová, nebo ji někdo na Macu smazal či přesunul: uloží se znovu.
+            name = freeName(created: created, title: title)
+            try fm.moveItem(at: temp, to: folder.appendingPathComponent(name))
+        }
+        stamp(folder.appendingPathComponent(name), created: created)
+        let entry = Entry(file: name, sha256: sha256, size: size, created: created, duration: duration,
+                          received: Date(), title: Store.cleanTitle(title))
+        entries[id] = entry
+        save()
+        return (entry, replaced)
+    }
+
+    /// Přejmenuje soubor podle nového názvu. Nil, pokud Mac nahrávku nezná.
+    /// Když ji někdo na Macu smazal nebo přesunul, jen si zapamatuje název.
+    func rename(id: String, title: String?) throws -> Entry? {
+        guard var entry = entries[id] else { return nil }
+        let fm = FileManager.default
+        let current = folder.appendingPathComponent(entry.file)
+        if fm.fileExists(atPath: current.path) {
+            let name = freeName(created: entry.created, title: title, keeping: entry.file)
+            if name != entry.file {
+                try fm.moveItem(at: current, to: folder.appendingPathComponent(name))
+                entry.file = name
+            }
+        }
+        entry.title = Store.cleanTitle(title)
         entries[id] = entry
         save()
         return entry
@@ -261,6 +326,7 @@ final class Client {
         let sha256: String
         let created: Date
         let duration: Double
+        let title: String?
         let length: Int64
         let temp: URL
         let file: FileHandle
@@ -335,6 +401,9 @@ final class Client {
             respond(200, ["ok": true, "name": computerName, "count": store.entries.count])
         case "PUT" where path.hasPrefix(prefix):
             beginUpload(head, id: String(path.dropFirst(prefix.count)), rest: rest)
+        case "PATCH" where path.hasPrefix(prefix):
+            let id = String(path.dropFirst(prefix.count))
+            readSmallBody(head, rest: rest) { [weak self] body in self?.rename(id: id, body: body) }
         default:
             fail(404, "Neznámá adresa.")
         }
@@ -353,6 +422,7 @@ final class Client {
         else { return fail(400, "Chybí kontrolní součet.") }
         let created = parseDate(head.headers["x-recorder-created"]) ?? Date()
         let duration = head.headers["x-recorder-duration"].flatMap(Double.init) ?? 0
+        let title = head.headers["x-recorder-title"].flatMap { $0.removingPercentEncoding }
 
         let id = uuid.uuidString
         let temp = store.incoming.appendingPathComponent("\(id)-\(UUID().uuidString.prefix(8)).part")
@@ -362,7 +432,7 @@ final class Client {
             log("Nejde vytvořit \(temp.path)")
             return fail(507, "Na Macu nejde nahrávku uložit.")
         }
-        upload = Upload(id: id, sha256: sha, created: created, duration: duration, length: length, temp: temp, file: file)
+        upload = Upload(id: id, sha256: sha, created: created, duration: duration, title: title, length: length, temp: temp, file: file)
         received = 0
         hasher = SHA256()
 
@@ -424,18 +494,67 @@ final class Client {
             return fail(422, "Nahrávka dorazila poškozená.")
         }
         if let existing = store.entry(for: upload.id), existing.sha256 == digest {
+            // Stejná nahrávka podruhé (telefon nedostal odpověď): jen případně srovnat název.
             try? fm.removeItem(at: upload.temp)
-            return respond(200, ["ok": true, "file": existing.file, "duplicate": true])
+            var file = existing.file
+            if Store.cleanTitle(upload.title) != existing.title, let renamed = try? store.rename(id: upload.id, title: upload.title) {
+                file = renamed.file
+            }
+            return respond(200, ["ok": true, "file": file, "duplicate": true])
         }
         do {
-            let entry = try store.commit(temp: upload.temp, id: upload.id, sha256: digest, size: upload.length,
-                                         created: upload.created, duration: upload.duration)
-            log("\(peer): uloženo \(entry.file) (\(upload.length) B, \(Int(upload.duration.rounded())) s)")
-            respond(201, ["ok": true, "file": entry.file])
+            let (entry, replaced) = try store.commit(temp: upload.temp, id: upload.id, sha256: digest, size: upload.length,
+                                                     created: upload.created, duration: upload.duration, title: upload.title)
+            log("\(peer): \(replaced ? "nahrazeno" : "uloženo") \(entry.file) (\(upload.length) B, \(Int(upload.duration.rounded())) s)")
+            respond(replaced ? 200 : 201, ["ok": true, "file": entry.file, "replaced": replaced])
         } catch {
             try? fm.removeItem(at: upload.temp)
             log("Uložení do \(store.folder.path) selhalo: \(error.localizedDescription)")
             fail(507, "Na Macu nejde nahrávku uložit: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: Přejmenování
+
+    /// Krátké tělo požadavku (JSON), nejvýš 16 kB.
+    private func readSmallBody(_ head: RequestHead, rest: Data, then handler: @escaping (Data) -> Void) {
+        guard let lengthText = head.headers["content-length"], let length = Int(lengthText), length >= 0 else {
+            return fail(411, "Chybí délka.")
+        }
+        guard length <= 16 * 1024 else { return fail(413, "Příliš dlouhé.") }
+        var body = rest
+        func next() {
+            if body.count >= length { return handler(body.prefix(length)) }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
+                guard let self, !self.closed else { return }
+                if let data { body.append(data) }
+                if body.count >= length {
+                    handler(body.prefix(length))
+                } else if isComplete || error != nil {
+                    self.close()
+                } else {
+                    next()
+                }
+            }
+        }
+        next()
+    }
+
+    private func rename(id rawID: String, body: Data) {
+        guard let uuid = UUID(uuidString: rawID) else { return fail(400, "Špatné označení nahrávky.") }
+        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return fail(400, "Čekám JSON s názvem.")
+        }
+        let title = json["title"] as? String
+        do {
+            guard let entry = try store.rename(id: uuid.uuidString, title: title) else {
+                return fail(404, "Mac tuhle nahrávku nemá.")
+            }
+            log("\(peer): přejmenováno na \(entry.file)")
+            respond(200, ["ok": true, "file": entry.file])
+        } catch {
+            log("Přejmenování selhalo: \(error.localizedDescription)")
+            fail(507, "Na Macu nejde nahrávku přejmenovat: \(error.localizedDescription)")
         }
     }
 
