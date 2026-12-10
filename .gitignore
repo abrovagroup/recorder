@@ -1,0 +1,7 @@
+.DS_Store
+.dev/
+mac/build/
+ios/build/
+ios/Generated/
+ios/Recorder.xcodeproj/
+*.ipa

@@ -1,0 +1,49 @@
+# Projekt pro iPhone, Xcode projekt z něj vyrobí XcodeGen (v GitHub Actions: xcodegen generate).
+name: Recorder
+options:
+  bundleIdPrefix: com.abrovagroup
+  deploymentTarget:
+    iOS: "18.0"
+  developmentLanguage: cs
+targets:
+  Recorder:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: Recorder
+        CFBundleDevelopmentRegion: cs
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIRequiredDeviceCapabilities: [arm64]
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIUserInterfaceStyle: Dark
+        # Nahrávání pokračuje i se zamčeným telefonem; „fetch“ dovolí občas poslat čekající nahrávky na pozadí.
+        UIBackgroundModes: [audio, fetch]
+        BGTaskSchedulerPermittedIdentifiers: [com.abrovagroup.recorder.sync]
+        NSMicrophoneUsageDescription: Recorder nahrává mikrofonem tvoje nápady a myšlenky.
+        NSLocalNetworkUsageDescription: Recorder posílá nahrávky na tvůj Mac v místní síti.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.abrovagroup.recorder
+        PRODUCT_NAME: Recorder
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO

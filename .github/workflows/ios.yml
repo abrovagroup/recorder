@@ -1,0 +1,57 @@
+name: iPhone
+
+# Sestaví aplikaci pro iPhone bez podpisu. Podepisuje se (a klíč k Macu se do ní vkládá) až na Macu
+# vlastníka skriptem ios/scripts/sign-install.sh, takže v repozitáři ani v cloudu nejsou žádná tajemství.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+
+jobs:
+  build:
+    # Macy na arm64 bývají přetížené (úloha pak vůbec nezačne), proto souběžně i Intel.
+    # Stačí, když doběhne jedna; podpisový skript si vezme kterékoli hotové sestavení.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Projekt
+        working-directory: ios
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE"; fi
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Sestavení
+        working-directory: ios
+        run: |
+          if ! xcodebuild -project Recorder.xcodeproj -scheme Recorder -configuration Release -sdk iphoneos \
+              -destination 'generic/platform=iOS' -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+              build > build.log 2>&1; then
+            grep -E "error:|fatal error" build.log | sort -u | head -80
+            tail -60 build.log
+            exit 1
+          fi
+          grep -E "warning:.*/ios/Sources/" build.log | sort -u | head -40 || true
+          tail -3 build.log
+          ls -la build/Build/Products/Release-iphoneos/
+
+      - name: Balíček
+        run: ditto -c -k --sequesterRsrc --keepParent ios/build/Build/Products/Release-iphoneos/Recorder.app Recorder-unsigned.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recorder-ios-unsigned-${{ matrix.runner }}
+          path: Recorder-unsigned.zip
+          retention-days: 30
