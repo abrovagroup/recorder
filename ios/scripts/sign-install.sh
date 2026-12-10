@@ -3,6 +3,7 @@
 # a nahraje ji kabelem do všech připojených iPhonů. Nepotřebuje Xcode.
 #   ios/scripts/sign-install.sh                          poslední úspěšné sestavení z GitHub Actions
 #   ios/scripts/sign-install.sh cesta/k/Recorder-unsigned.zip
+#   ios/scripts/sign-install.sh --sign-only [zip]        jen podepsat do .dev/Recorder.ipa (telefon bez kabelu)
 # Potřebuje: nainstalovaný server (mac/install.sh), profil „iOS Team Provisioning Profile: *“ s telefony,
 # k němu certifikát v klíčence, ideviceinstaller (brew install ideviceinstaller) a gh.
 set -eu
@@ -12,6 +13,9 @@ PROFILES="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 PB=/usr/libexec/PlistBuddy
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/recorder-ios.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
+
+SIGN_ONLY=0
+if [ "${1:-}" = "--sign-only" ]; then SIGN_ONLY=1; shift; fi
 
 # 0) Sestavení z GitHubu, pokud nebylo zadané.
 ZIP=${1:-}
@@ -93,7 +97,11 @@ for UDID in $(idevice_id -l); do
     echo "iPhone $UDID v profilu není (je potřeba ho zaregistrovat), přeskakuji."
   fi
 done
-[ -n "$DEVICES" ] || { echo "Žádný iPhone z profilu není připojený (nebo není odemčený a spárovaný)."; exit 1; }
+if [ -z "$DEVICES" ] && [ "$SIGN_ONLY" = 0 ]; then
+  echo "Žádný iPhone z profilu není připojený (nebo není odemčený a spárovaný)."
+  echo "Telefon bez kabelu: ios/scripts/sign-install.sh --sign-only (jen podepíše do .dev/Recorder.ipa)"
+  exit 1
+fi
 
 # 4) Certifikát z profilu, který je v klíčence a platí nejdéle.
 IDENT=""
@@ -143,6 +151,10 @@ mv "$APP" "$WORK/Payload/Recorder.app"
 (cd "$WORK" && zip -qry Recorder.ipa Payload)
 cp "$WORK/Recorder.ipa" .dev/Recorder.ipa
 chmod 600 .dev/Recorder.ipa   # obsahuje klíč k Macu
+if [ "$SIGN_ONLY" = 1 ]; then
+  echo "Podepsaná aplikace: .dev/Recorder.ipa"
+  exit 0
+fi
 for UDID in $DEVICES; do
   echo "Nahrávám do telefonu $UDID…"
   ideviceinstaller -u "$UDID" install .dev/Recorder.ipa

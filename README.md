@@ -46,6 +46,14 @@ gh run watch                      # počkat na sestavení
 ios/scripts/sign-install.sh       # stáhne poslední úspěšné, vloží klíč a adresy Macu, podepíše, nahraje
 ```
 
+Telefon bez kabelu (třeba mimo kancelář, přes Tailscale):
+
+```sh
+ios/scripts/install-ota.sh        # podepíše a vypíše odkaz https://…ts.net:8460/…/, platí jen v Tailscale
+```
+
+Odkaz se otevře v Safari v iPhonu → **Nainstalovat** → **Instalovat**. Jakmile si telefon aplikaci stáhne, sdílení se samo vypne a dočasná kopie aplikace (s klíčem) se smaže. Přímé nahrání po síti jako kabelem přes Tailscale nejde, telefon takové spojení ukončí.
+
 **Certifikát platí do 30. 12. 2026, profil do 10. 1. 2027** (stejné jako u MM CLI a Mailu). Potom aplikace v telefonu přestane jít spustit a je potřeba nový certifikát a znovu `sign-install.sh`. Nahrávky v telefonu nové nahrání aplikace nesmaže.
 
 Když se změní adresa Macu v místní síti, stačí aplikaci znovu podepsat a nahrát (adresy se zjišťují při podpisu). Přes Tailscale se mezitím připojí dál.
