@@ -38,7 +38,7 @@ Jiná složka pro nahrávky: `folder` v `~/Library/Application Support/Recorder/
 
 ## Aplikace do iPhonu (bez Xcode)
 
-Sestavuje se bez podpisu v GitHub Actions v soukromém repozitáři `abrovagroup/recorder` (workflow `iPhone`, spouští se při změně v `ios/`). Podepisuje se a kabelem nahrává tady, do všech připojených telefonů, které jsou v profilu:
+Sestavuje se bez podpisu v GitHub Actions ve veřejném repozitáři `abrovagroup/recorder` (veřejné mají Macy na GitHubu zdarma; žádná tajemství v něm nejsou) (workflow `iPhone`, spouští se při změně v `ios/`). Podepisuje se a kabelem nahrává tady, do všech připojených telefonů, které jsou v profilu:
 
 ```sh
 git push                          # změny v ios/ → sestavení na GitHubu (~5 min)
