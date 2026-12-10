@@ -22,6 +22,7 @@ struct UploadMeta: Sendable {
     let created: Date
     let duration: TimeInterval
     let sha256: String
+    var title: String? = nil
 }
 
 /// HTTPS spojení s Recorder Serverem na Macu. Přijme jen certifikát s otiskem z nastavení aplikace.
@@ -104,11 +105,29 @@ final class MacClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         request.setValue(meta.sha256, forHTTPHeaderField: "X-Recorder-SHA256")
         request.setValue(MacClient.iso.string(from: meta.created), forHTTPHeaderField: "X-Recorder-Created")
         request.setValue(String(format: "%.3f", meta.duration), forHTTPHeaderField: "X-Recorder-Duration")
+        if let title = meta.title { request.setValue(MacClient.encodeHeader(title), forHTTPHeaderField: "X-Recorder-Title") }
         let delegate = UploadProgress(progress)
         let (data, response) = try await session.upload(for: request, fromFile: file, delegate: delegate)
         let json = try check(data: data, response: response)
         guard let name = json["file"] as? String else { throw MacClientError.badResponse }
         return name
+    }
+
+    /// Přejmenuje nahrávku na Macu. Vrací nové jméno souboru; 404 = Mac ji nezná.
+    func rename(id: UUID, title: String?, host: String) async throws -> String {
+        var request = request(host: host, path: "/v1/recordings/\(id.uuidString)", method: "PATCH", timeout: 20)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["title": title ?? ""])
+        let (data, response) = try await session.data(for: request)
+        let json = try check(data: data, response: response)
+        guard let name = json["file"] as? String else { throw MacClientError.badResponse }
+        return name
+    }
+
+    /// Hlavička smí mít jen ASCII: všechno kromě písmen bez diakritiky a číslic se zakóduje (%20, %C4%8D…).
+    static func encodeHeader(_ text: String) -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~")
+        return text.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
     }
 
     @discardableResult

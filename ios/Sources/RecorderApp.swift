@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct RecorderApp: App {
-    @State private var model = AppModel()
+    @State private var model = AppModel.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -10,7 +10,7 @@ struct RecorderApp: App {
             ContentView()
                 .environment(model)
                 .preferredColorScheme(.dark)
-                .tint(Theme.record)
+                .tint(Theme.text)
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {

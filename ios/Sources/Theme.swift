@@ -9,7 +9,6 @@ enum Theme {
     static let tertiary = Color.white.opacity(0.34)
     static let hairline = Color.white.opacity(0.08)
     static let record = Color(red: 0.949, green: 0.282, blue: 0.247)       // #F2483F
-    static let online = Color(red: 0.373, green: 0.788, blue: 0.541)       // #5FC98A
     static let waiting = Color(red: 0.910, green: 0.706, blue: 0.369)      // #E8B45E
 }
 
@@ -38,13 +37,25 @@ enum Format {
         return text.prefix(1).uppercased() + text.dropFirst()
     }
 
-    /// 1 nahrávka, 2 nahrávky, 5 nahrávek
-    static func recordings(_ n: Int) -> String {
+    /// Středa 10. prosince 2026, 21:30
+    static func full(_ date: Date) -> String {
+        let text = date.formatted(Date.FormatStyle(locale: czech).weekday(.wide).day().month(.wide).year())
+        return text.prefix(1).uppercased() + text.dropFirst() + ", " + time(date)
+    }
+
+    /// 1 nahrávka čeká, 3 nahrávky čekají, 5 nahrávek čeká
+    static func waiting(_ n: Int) -> String {
         switch n {
-        case 1: return "1 nahrávka"
-        case 2...4: return "\(n) nahrávky"
-        default: return "\(n) nahrávek"
+        case 1: return "1 nahrávka čeká na Mac"
+        case 2...4: return "\(n) nahrávky čekají na Mac"
+        default: return "\(n) nahrávek čeká na Mac"
         }
+    }
+
+    /// 1×, 1,25×, 1,5×, 2×
+    static func rate(_ rate: Float) -> String {
+        let text = rate == rate.rounded() ? String(Int(rate)) : String(format: "%g", rate).replacingOccurrences(of: ".", with: ",")
+        return text + "×"
     }
 
     static func size(_ bytes: Int64) -> String {

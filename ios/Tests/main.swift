@@ -129,6 +129,35 @@ func run() async {
     }
 
     do {
+        var titled = try meta(for: c, created: created)
+        titled.title = "Nápad na web: verze 2/3"
+        let name = try await client.upload(file: c, meta: titled, host: "127.0.0.1") { _ in }
+        check(name.hasSuffix(" Nápad na web verze 2 3.m4a"), "název v jménu souboru, bez / a : (\(name))")
+        let renamedName = try await client.rename(id: titled.id, title: "Úplně jiný název", host: "127.0.0.1")
+        check(renamedName.hasSuffix(" Úplně jiný název.m4a") && files().contains(renamedName) && !files().contains(name),
+              "přejmenování na Macu (\(renamedName))")
+        let cleared = try await client.rename(id: titled.id, title: nil, host: "127.0.0.1")
+        check(!cleared.contains("název") && files().contains(cleared), "smazaný název vrátí jméno jen s datem (\(cleared))")
+        _ = try await client.rename(id: titled.id, title: "Zpátky", host: "127.0.0.1")
+        // Stejné id, jiný obsah (donahráno v telefonu): Mac nahradí soubor, jméno zůstane.
+        let count = files().count
+        var longer = try meta(for: merged, id: titled.id, created: created)
+        longer.title = "Zpátky"
+        let replacedName = try await client.upload(file: merged, meta: longer, host: "127.0.0.1") { _ in }
+        check(replacedName.hasSuffix(" Zpátky.m4a") && files().count == count
+              && (try? Data(contentsOf: folder.appendingPathComponent(replacedName))) == (try? Data(contentsOf: merged)),
+              "donahraná nahrávka nahradí soubor (\(replacedName))")
+        do {
+            _ = try await client.rename(id: UUID(), title: "x", host: "127.0.0.1")
+            check(false, "přejmenování neznámé nahrávky")
+        } catch MacClientError.rejected(let status, _) {
+            check(status == 404, "přejmenování neznámé nahrávky: 404")
+        }
+    } catch {
+        check(false, "názvy a přejmenování: \(error)")
+    }
+
+    do {
         let bad = UploadMeta(id: UUID(), created: created, duration: 1, sha256: String(repeating: "0", count: 64))
         _ = try await client.upload(file: single, meta: bad, host: "127.0.0.1") { _ in }
         check(false, "poškozená nahrávka se odmítne")
@@ -138,7 +167,7 @@ func run() async {
     } catch {
         check(false, "poškozená nahrávka: \(error)")
     }
-    check(files().count == 2, "po odmítnutí nezůstal na Macu žádný soubor navíc")
+    check(files().count == 3, "po odmítnutí nezůstal na Macu žádný soubor navíc")
 
     // Velký soubor (20 MB) dorazí celý.
     let big = work.appendingPathComponent("big.m4a")
@@ -186,7 +215,7 @@ func run() async {
             try FileManager.default.copyItem(at: source, to: target)
             let hash = try FileHash.sha256(of: target)
             try library.add(Recording(id: recordingID, created: Date().addingTimeInterval(Double(index) * 90),
-                                      duration: 1, size: hash.size, sha256: hash.hex, uploadedAt: nil, remoteName: nil))
+                                      duration: 1, size: hash.size, sha256: hash.hex))
         }
     }
     let pendingBefore = await MainActor.run { library.pending.count }
@@ -196,7 +225,49 @@ func run() async {
     check(pendingAfter == 0 && link == .online, "synchronizace poslala obě nahrávky")
     check(files().count == before + 2 && names.count == 2, "na Macu přibyly dvě (\(names.joined(separator: ", ")))")
     let reloaded = await MainActor.run { Library(directory: libraryDir).recordings }
-    check(reloaded.count == 2 && reloaded.allSatisfy(\.isUploaded), "stav nahrání přežije restart aplikace")
+    check(reloaded.count == 2 && reloaded.allSatisfy(\.isOnMac), "stav nahrání přežije restart aplikace")
+
+    // Přejmenování v aplikaci → soubor na Macu se přejmenuje.
+    let first = await MainActor.run { library.recordings.last! }
+    let oldName = first.remoteName!
+    await MainActor.run { library.rename(first.id, to: "  Schůzka s Petrem  ") }
+    check(await MainActor.run { library.pending.count } == 1, "přejmenovaná nahrávka čeká na Mac")
+    await sync.run()
+    let renamed = await MainActor.run { library.recording(first.id)! }
+    check(renamed.remoteName?.hasSuffix(" Schůzka s Petrem.m4a") == true && !files().contains(oldName)
+          && files().contains(renamed.remoteName!) && !renamed.needsSync,
+          "přejmenování se promítne na Mac (\(renamed.remoteName ?? "nic"))")
+
+    // Donahrání: nový zvuk se stejným id → Mac nahradí obsah téhož souboru.
+    let countBefore = files().count
+    let extended = work.appendingPathComponent("extended.m4a")
+    let firstAudio = await MainActor.run { library.audioURL(for: first.id) }
+    _ = try? await AudioMerge.merge([firstAudio, b], into: extended)
+    let extendedHash = try! FileHash.sha256(of: extended)
+    try! await MainActor.run {
+        try library.replaceAudio(first.id, with: extended, duration: 1.5, size: extendedHash.size, sha256: extendedHash.hex)
+    }
+    check(await MainActor.run { library.recording(first.id)!.needsUpload }, "donahraná nahrávka čeká na Mac")
+    await sync.run()
+    let afterAppend = await MainActor.run { library.recording(first.id)! }
+    let onMac = try? Data(contentsOf: folder.appendingPathComponent(afterAppend.remoteName ?? "-"))
+    check(!afterAppend.needsSync && files().count == countBefore && afterAppend.remoteName == renamed.remoteName
+          && onMac == (try? Data(contentsOf: firstAudio)),
+          "donahraná verze nahradí soubor na Macu, žádná kopie")
+
+    // Popis z první verze aplikace (bez uploadedSHA) se načte jako nahraný.
+    let legacyID = UUID()
+    let legacy = """
+    {"id":"\(legacyID.uuidString)","created":"2026-12-10T20:00:00Z","duration":3,"size":10,"sha256":"abc",
+     "uploadedAt":"2026-12-10T20:01:00Z","remoteName":"2026-12-10 21.00.m4a"}
+    """
+    let legacyDir = work.appendingPathComponent("legacy")
+    try! fm.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+    try! Data(legacy.utf8).write(to: legacyDir.appendingPathComponent("\(legacyID.uuidString).json"))
+    try! Data("x".utf8).write(to: legacyDir.appendingPathComponent("\(legacyID.uuidString).m4a"))
+    let legacyLoaded = await MainActor.run { Library(directory: legacyDir).recordings }
+    check(legacyLoaded.count == 1 && legacyLoaded[0].isOnMac && !legacyLoaded[0].needsSync && !legacyLoaded[0].starred,
+          "nahrávky z první verze se načtou a neposílají znovu")
 
     // Synchronizace bez Macu: nic se neztratí, nahrávka čeká.
     let (offlineLibrary, offlineSync) = await MainActor.run { () -> (Library, Sync) in

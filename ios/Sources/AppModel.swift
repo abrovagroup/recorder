@@ -9,13 +9,15 @@ import BackgroundTasks
 @Observable
 final class AppModel {
     static let refreshTaskID = "com.abrovagroup.recorder.sync"
+    /// Jedna instance pro okno aplikace i pro zkratky (Akční tlačítko, Siri).
+    static let shared = AppModel()
 
     let library: Library
     let recorder: Recorder
     let player: Player
     let sync: Sync
 
-    init() {
+    private init() {
         let library = Library(directory: Library.defaultDirectory())
         self.library = library
         recorder = Recorder(library: library)
@@ -37,6 +39,31 @@ final class AppModel {
     func toggleRecording() {
         if recorder.state != .recording { player.stop() }
         recorder.toggle()
+    }
+
+    /// Zkratka „Nahrát nápad“: začne nahrávat, nebo pokračuje v pozastavené nahrávce.
+    func recordFromShortcut() async {
+        player.stop()
+        switch recorder.state {
+        case .idle: await recorder.start()
+        case .paused: await recorder.resume()
+        case .recording, .saving: break
+        }
+    }
+
+    func append(to recording: Recording) {
+        guard recorder.state == .idle else { return }
+        player.stop()
+        Task { await recorder.startAppending(to: recording) }
+    }
+
+    func rename(_ recording: Recording, to title: String) {
+        library.rename(recording.id, to: title)
+        sync.kick()
+    }
+
+    func toggleStar(_ recording: Recording) {
+        library.toggleStar(recording.id)
     }
 
     func delete(_ recording: Recording) {

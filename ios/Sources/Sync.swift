@@ -67,6 +67,8 @@ final class Sync {
     }
 
     var pendingCount: Int { library.pending.count }
+    /// Chyba u některé z čekajících nahrávek (smazané se nepočítají).
+    var currentFailure: String? { library.pending.lazy.compactMap { self.failures[$0.id] }.first }
     var isUploading: Bool { !progress.isEmpty }
 
     /// Spustí synchronizaci, pokud už neběží (jinak proběhne ještě jednou po té současné).
@@ -84,10 +86,12 @@ final class Sync {
         let background = UIApplication.shared.beginBackgroundTask(withName: "Nahrávání na Mac")
         defer { UIApplication.shared.endBackgroundTask(background) }
         #endif
+        var rounds = 0
         repeat {
             again = false
             await pass()
-        } while again
+            rounds += 1
+        } while again && rounds < 4
         running = false
     }
 
@@ -127,17 +131,20 @@ final class Sync {
 
         for recording in library.pending {
             let id = recording.id
-            guard library.recording(id) != nil else { continue }   // mezitím smazaná
-            progress[id] = 0
-            defer { progress[id] = nil }
-            let meta = UploadMeta(id: id, created: recording.created, duration: recording.duration, sha256: recording.sha256)
+            guard let current = library.recording(id), current.needsSync else { continue }   // mezitím smazaná nebo hotová
             do {
-                let name = try await client.upload(file: library.audioURL(for: id), meta: meta, host: host) { value in
-                    Task { @MainActor [weak self] in
-                        if self?.progress[id] != nil { self?.progress[id] = value }
+                if current.needsUpload {
+                    try await upload(current, client: client, host: host)
+                } else {
+                    do {
+                        let name = try await client.rename(id: id, title: current.title, host: host)
+                        library.markRenamed(id, title: current.title, remoteName: name)
+                    } catch MacClientError.rejected(404, _) {
+                        // Mac ji nezná (nový rejstřík na Macu): pošle se celá.
+                        library.forgetUpload(id)
+                        if let again = library.recording(id) { try await upload(again, client: client, host: host) }
                     }
                 }
-                library.markUploaded(id, remoteName: name)
                 failures[id] = nil
                 lastContact = Date()
             } catch let error as MacClientError {
@@ -164,6 +171,22 @@ final class Sync {
                 return scheduleRetry()
             }
         }
+        // Během nahrávání mohlo něco přibýt (přejmenování, donahrání).
+        if library.pending.contains(where: { failures[$0.id] == nil }) { again = true }
+    }
+
+    private func upload(_ recording: Recording, client: MacClient, host: String) async throws {
+        let id = recording.id
+        progress[id] = 0
+        defer { progress[id] = nil }
+        let meta = UploadMeta(id: id, created: recording.created, duration: recording.duration,
+                              sha256: recording.sha256, title: recording.title)
+        let name = try await client.upload(file: library.audioURL(for: id), meta: meta, host: host) { value in
+            Task { @MainActor [weak self] in
+                if self?.progress[id] != nil { self?.progress[id] = value }
+            }
+        }
+        library.markUploaded(id, sha256: meta.sha256, title: meta.title, remoteName: name)
     }
 
     /// Další pokus za 5 s, pak čím dál později, nejvýš po 5 minutách.

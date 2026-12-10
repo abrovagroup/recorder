@@ -21,8 +21,12 @@ struct ActiveRecording: Codable {
     let id: UUID
     let created: Date
     var parts: [Part]
+    /// Donahrávání: nahrávka v knihovně, ke které se úseky připojí, a její délka na začátku.
+    var appendTo: UUID? = nil
+    var baseDuration: TimeInterval? = nil
 
-    var duration: TimeInterval { parts.reduce(0) { $0 + $1.duration } }
+    /// Celková délka včetně původní nahrávky při donahrávání.
+    var duration: TimeInterval { (baseDuration ?? 0) + parts.reduce(0) { $0 + $1.duration } }
 }
 
 /// Nahrávání s pauzami. Každý úsek mezi pauzami je samostatný soubor; pauza ho uzavře,
@@ -74,6 +78,8 @@ final class Recorder {
     }
 
     var isActive: Bool { state != .idle }
+    /// Nahrávka, ke které se právě donahrává.
+    var appendingTo: UUID? { current?.appendTo }
 
     // MARK: - Ovládání
 
@@ -88,13 +94,21 @@ final class Recorder {
     }
 
     func start() async {
+        await begin(ActiveRecording(id: UUID(), created: Date(), parts: []))
+    }
+
+    /// Donahrát k uložené nahrávce: nové úseky se po uložení připojí na její konec.
+    func startAppending(to saved: Recording) async {
+        await begin(ActiveRecording(id: UUID(), created: Date(), parts: [], appendTo: saved.id, baseDuration: saved.duration))
+    }
+
+    private func begin(_ recording: ActiveRecording) async {
         await restoreTask?.value
         guard state == .idle else { return }
         guard await microphoneAllowed() else {
             microphoneDenied = true
             return
         }
-        let recording = ActiveRecording(id: UUID(), created: Date(), parts: [])
         do {
             try FileManager.default.createDirectory(at: folder(for: recording), withIntermediateDirectories: true)
         } catch {
@@ -103,7 +117,7 @@ final class Recorder {
         }
         current = recording
         levels = []
-        elapsed = 0
+        elapsed = recording.duration
         saveState()
         if !beginPart() {
             removeFiles()
@@ -219,6 +233,9 @@ final class Recorder {
     }
 
     private func save(_ recording: ActiveRecording) async throws -> Recording {
+        if let target = recording.appendTo, library.recording(target) != nil {
+            return try await append(recording, to: target)
+        }
         let dir = folder(for: recording)
         let parts = recording.parts.map { dir.appendingPathComponent($0.file) }
         let output = library.audioURL(for: recording.id)
@@ -227,7 +244,7 @@ final class Recorder {
             let duration = try await AudioMerge.merge(parts, into: output)
             let hash = try await Task.detached(priority: .userInitiated) { try FileHash.sha256(of: output) }.value
             let saved = Recording(id: recording.id, created: recording.created, duration: duration,
-                                  size: hash.size, sha256: hash.hex, uploadedAt: nil, remoteName: nil)
+                                  size: hash.size, sha256: hash.hex)
             try library.add(saved)
             try? FileManager.default.removeItem(at: dir)
             return saved
@@ -235,6 +252,22 @@ final class Recorder {
             try? FileManager.default.removeItem(at: output)
             throw error
         }
+    }
+
+    /// Složí původní nahrávku s novými úseky vedle ní a teprve pak ji nahradí. Když se cokoli pokazí,
+    /// původní nahrávka zůstane, jak byla.
+    private func append(_ recording: ActiveRecording, to target: UUID) async throws -> Recording {
+        let dir = folder(for: recording)
+        let parts = recording.parts.map { dir.appendingPathComponent($0.file) }
+        guard !parts.isEmpty else { throw AudioMergeError.nothingToSave }
+        let output = dir.appendingPathComponent("merged.m4a")
+        try? FileManager.default.removeItem(at: output)
+        let duration = try await AudioMerge.merge([library.audioURL(for: target)] + parts, into: output)
+        let hash = try await Task.detached(priority: .userInitiated) { try FileHash.sha256(of: output) }.value
+        try library.replaceAudio(target, with: output, duration: duration, size: hash.size, sha256: hash.hex)
+        try? FileManager.default.removeItem(at: dir)
+        guard let saved = library.recording(target) else { throw CocoaError(.fileNoSuchFile) }
+        return saved
     }
 
     private func removeFiles() {
@@ -292,6 +325,13 @@ final class Recorder {
         saveState()
         elapsed = newest.duration
         state = .paused
+        if let target = newest.appendTo, library.recording(target) == nil {
+            // Nahrávka, ke které se donahrávalo, mezitím zmizela: z úseků bude nová.
+            current?.appendTo = nil
+            current?.baseDuration = nil
+            elapsed = current?.duration ?? 0
+            saveState()
+        }
         notice = "Nahrávka z minula je pozastavená. Můžeš pokračovat, nebo ji uložit."
     }
 

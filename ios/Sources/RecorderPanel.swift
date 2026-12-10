@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Spodní část obrazovky: velké tlačítko, čas a hlasitost. Na boku Zahodit a Uložit, když se nahrává.
+/// Spodní část obrazovky: velké tlačítko, a když se nahrává, čas, hlasitost, Zahodit a Uložit.
 struct RecorderPanel: View {
     @Environment(AppModel.self) private var model
     @State private var confirmDiscard = false
@@ -11,47 +11,51 @@ struct RecorderPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             if active { meter }
-            if let notice = recorder.notice { noticeView(notice) }
+            if let notice = recorder.notice {
+                noticeView(notice)
+            } else if !active, let status = SyncStatus(sync: model.sync) {
+                statusView(status)
+            }
             controls
-            Text("Klepni a řekni, co tě napadlo")
-                .font(.footnote)
-                .foregroundStyle(Theme.tertiary)
-                .padding(.top, 12)
-                .opacity(active ? 0 : 1)
-                .accessibilityHidden(active)
         }
         .padding(.horizontal, 24)
-        .padding(.top, active ? 22 : 26)
-        .padding(.bottom, 10)
+        .padding(.top, 20)
+        .padding(.bottom, 8)
         .frame(maxWidth: .infinity)
         .background(panelBackground)
         .animation(.spring(duration: 0.35, bounce: 0.15), value: active)
         .animation(.easeOut(duration: 0.2), value: recorder.notice)
         .modifier(Feedback(state: recorder.state))
-        .confirmationDialog("Zahodit tuhle nahrávku?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+        .confirmationDialog(recorder.appendingTo == nil ? "Zahodit tuhle nahrávku?" : "Zahodit, co jsi donahrál?",
+                            isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Zahodit", role: .destructive) { recorder.discard() }
             Button("Nechat", role: .cancel) {}
-        } message: {
-            Text("Nahrávka se neuloží do telefonu ani na Mac.")
         }
     }
 
     private var meter: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
+            if let id = recorder.appendingTo, let target = model.library.recording(id) {
+                Text("Donahrávání k \(target.title ?? Format.time(target.created))")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondary)
+                    .lineLimit(1)
+                    .padding(.bottom, 10)
+            }
             LevelMeter(levels: recorder.levels, live: recorder.state == .recording)
-                .frame(height: 44)
-                .padding(.bottom, 10)
+                .frame(height: 40)
+                .padding(.bottom, 12)
             Text(Format.duration(recorder.elapsed))
                 .font(.system(size: 52, weight: .light))
                 .monospacedDigit()
-                .foregroundStyle(Theme.text)
+                .foregroundStyle(recorder.state == .recording ? Theme.text : Theme.secondary)
                 .contentTransition(.numericText())
                 .accessibilityLabel("Délka \(Format.duration(recorder.elapsed))")
             Text(stateText)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(recorder.state == .recording ? Theme.record : Theme.secondary)
+                .font(.subheadline)
+                .foregroundStyle(Theme.secondary)
         }
-        .padding(.bottom, 22)
+        .padding(.bottom, 18)
         .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
@@ -67,6 +71,19 @@ struct RecorderPanel: View {
                 try? await Task.sleep(for: .seconds(8))
                 if recorder.notice == notice { recorder.notice = nil }
             }
+    }
+
+    private func statusView(_ status: SyncStatus) -> some View {
+        Button { model.sync.resume() } label: {
+            Text(status.text)
+                .font(.footnote)
+                .foregroundStyle(status.problem ? Theme.waiting : Theme.tertiary)
+                .multilineTextAlignment(.center)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 16)
+        .accessibilityHint("Zkusit poslat hned")
     }
 
     private var controls: some View {
@@ -95,10 +112,39 @@ struct RecorderPanel: View {
 
     private var stateText: String {
         switch recorder.state {
-        case .recording: return "Nahrává se"
         case .paused: return "Pozastaveno"
         case .saving: return "Ukládám…"
-        case .idle: return ""
+        case .recording, .idle: return " "
+        }
+    }
+}
+
+/// Jedna věta o odesílání na Mac, jen když něco čeká nebo nejde. Když je všechno na Macu, nic.
+struct SyncStatus {
+    let text: String
+    let problem: Bool
+
+    @MainActor
+    init?(sync: Sync) {
+        switch sync.link {
+        case .notConfigured:
+            return nil
+        case .wrongCertificate:
+            text = "Mac má jiný certifikát. Aplikaci je potřeba nainstalovat znovu."
+            problem = true
+        case .unauthorized:
+            text = "Mac nepřijal klíč aplikace. Aplikaci je potřeba nainstalovat znovu."
+            problem = true
+        default:
+            if let failure = sync.currentFailure {
+                text = "Mac nahrávku odmítl: \(failure)"
+                problem = true
+            } else if sync.pendingCount > 0 {
+                text = sync.isUploading ? "Posílám na Mac…" : Format.waiting(sync.pendingCount)
+                problem = false
+            } else {
+                return nil
+            }
         }
     }
 }
