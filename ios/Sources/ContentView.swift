@@ -90,9 +90,11 @@ struct RecordingList: View {
                                 .listRowSeparatorTint(Theme.hairline)
                                 .listRowInsets(EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20))
                                 .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) { requestDelete(recording) } label: {
+                                    // Bez role .destructive: ta by řádek schovala dřív, než se uživatel rozhodne.
+                                    Button { requestDelete(recording) } label: {
                                         Label("Smazat", systemImage: "trash")
                                     }
+                                    .tint(Theme.record)
                                 }
                                 .contextMenu {
                                     ShareLink(item: model.library.audioURL(for: recording.id),
@@ -109,6 +111,11 @@ struct RecordingList: View {
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(Theme.secondary)
                             .textCase(nil)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 6)
+                            .background(Theme.background)
+                            .listRowInsets(EdgeInsets())
                     }
                 }
             }
