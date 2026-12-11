@@ -156,7 +156,7 @@ if [ "$SIGN_ONLY" = 1 ]; then
   exit 0
 fi
 for UDID in $DEVICES; do
-  echo "Nahrávám do telefonu $UDID…"
+  echo "Nahrávám do telefonu ${UDID}…"
   ideviceinstaller -u "$UDID" install .dev/Recorder.ipa
 done
 echo "Hotovo. Recorder je v telefonu."
