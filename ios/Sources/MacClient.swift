@@ -24,6 +24,40 @@ struct UploadResult: Sendable {
     let isNew: Bool
 }
 
+/// Nahrávka, jak ji zná Mac (pro druhý telefon).
+struct RemoteRecording: Sendable {
+    let id: UUID
+    let created: Date
+    let duration: TimeInterval
+    let size: Int64
+    let sha256: String
+    let meta: RecordingMeta
+    /// Smazaná v jiném telefonu.
+    let deleted: Bool
+    /// Soubor na Macu je a jde stáhnout.
+    let available: Bool
+    let file: String
+
+    init?(_ json: [String: Any]) {
+        guard let idText = json["id"] as? String, let id = UUID(uuidString: idText),
+              let createdText = json["created"] as? String,
+              let created = MacClient.iso.date(from: createdText) ?? ISO8601DateFormatter().date(from: createdText),
+              let sha256 = json["sha256"] as? String
+        else { return nil }
+        self.id = id
+        self.created = created
+        duration = (json["duration"] as? NSNumber)?.doubleValue ?? 0
+        size = (json["size"] as? NSNumber)?.int64Value ?? 0
+        self.sha256 = sha256
+        meta = RecordingMeta(title: (json["title"] as? String)?.cleanedTitle,
+                             notes: json["notes"] as? String ?? "",
+                             marks: Mark.ordered(json["marks"] as? [String] ?? []).map(\.rawValue))
+        deleted = json["deleted"] as? Bool ?? false
+        available = json["available"] as? Bool ?? false
+        file = json["file"] as? String ?? ""
+    }
+}
+
 struct UploadMeta: Sendable {
     let id: UUID
     let created: Date
@@ -131,6 +165,44 @@ final class MacClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         let json = try check(data: data, response: response)
         guard let name = json["file"] as? String else { throw MacClientError.badResponse }
         return name
+    }
+
+    /// Změny na Macu od `since` (bez něj všechny nahrávky). Vrací nové pořadové číslo a nahrávky.
+    func changes(since: Int?, host: String) async throws -> (rev: Int, recordings: [RemoteRecording]) {
+        let path = "/v1/recordings" + (since.map { "?since=\($0)" } ?? "")
+        let (data, response) = try await session.data(for: request(host: host, path: path, method: "GET", timeout: 20))
+        let json = try check(data: data, response: response)
+        guard let rev = (json["rev"] as? NSNumber)?.intValue, let list = json["recordings"] as? [[String: Any]] else {
+            throw MacClientError.badResponse
+        }
+        return (rev, list.compactMap(RemoteRecording.init))
+    }
+
+    /// Stáhne zvuk nahrávky do dočasného souboru a ověří kontrolní součet.
+    func download(id: UUID, sha256: String, host: String) async throws -> URL {
+        let (temp, response) = try await session.download(for: request(host: host, path: "/v1/recordings/\(id.uuidString)",
+                                                                         method: "GET", timeout: 60))
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
+        try FileManager.default.moveItem(at: temp, to: target)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let json = (try? JSONSerialization.jsonObject(with: Data(contentsOf: target))) as? [String: Any] ?? [:]
+            try? FileManager.default.removeItem(at: target)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 { throw MacClientError.unauthorized }
+            throw MacClientError.rejected(status: status, message: json["error"] as? String ?? "Mac odpověděl chybou \(status).")
+        }
+        guard (try? FileHash.sha256(of: target).hex) == sha256 else {
+            try? FileManager.default.removeItem(at: target)
+            throw MacClientError.rejected(status: 422, message: "Nahrávka z Macu dorazila poškozená.")
+        }
+        return target
+    }
+
+    /// Smazání v telefonu: Mac nahrávku přesune do Smazané a druhý telefon ji smaže taky. 404 = Mac ji nezná.
+    func delete(id: UUID, host: String) async throws {
+        let (data, response) = try await session.data(for: request(host: host, path: "/v1/recordings/\(id.uuidString)",
+                                                                    method: "DELETE", timeout: 20))
+        try check(data: data, response: response)
     }
 
     /// Hlavička smí mít jen ASCII: všechno kromě písmen bez diakritiky a číslic se zakóduje (%20, %C4%8D…).

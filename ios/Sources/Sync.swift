@@ -27,6 +27,8 @@ final class Sync {
     private(set) var failures: [UUID: String] = [:]
     private(set) var lastContact: Date?
     var macName: String { client?.config.name ?? "Mac" }
+    /// Nahrávky, které teď synchronizace nesmí smazat ani nahradit (právě se k nim nahrává).
+    var isBusy: (UUID) -> Bool = { _ in false }
 
     private let library: Library
     private let client: MacClient?
@@ -100,6 +102,7 @@ final class Sync {
         retryTask?.cancel()
         retryTask = nil
 
+        let reused = host != nil
         if host == nil {
             if link != .online { link = .searching }
             do {
@@ -115,16 +118,32 @@ final class Sync {
                 link = .offline
                 return scheduleRetry()
             }
-        } else if library.pending.isEmpty {
-            // Nic nečeká, jen ověřit, že je Mac pořád k zastižení.
-            do {
-                try await client.ping(host: host!)
-            } catch {
-                host = nil
-                return await pass()
-            }
         }
         guard let host else { return }
+
+        // Smazané v telefonu a novinky z Macu (z druhého telefonu). Zároveň ověří, že je Mac pořád k zastižení.
+        do {
+            try await sendDeletions(client: client, host: host)
+            try await pull(client: client, host: host)
+        } catch let error as MacClientError {
+            switch error {
+            case .unauthorized:
+                link = .unauthorized
+                self.host = nil
+                return scheduleRetry()
+            case .wrongCertificate:
+                link = .wrongCertificate
+                self.host = nil
+                return scheduleRetry()
+            case .rejected, .badResponse:
+                break   // odeslání vlastních nahrávek to nebrzdí
+            }
+        } catch {
+            self.host = nil
+            if reused { return await pass() }   // Mac je možná na jiné adrese
+            link = .offline
+            return scheduleRetry()
+        }
         link = .online
         lastContact = Date()
         retryDelay = 5
@@ -174,6 +193,57 @@ final class Sync {
         }
         // Během nahrávání mohlo něco přibýt (přejmenování, poznámky, donahrání).
         if library.pending.contains(where: { failures[$0.id] == nil }) { again = true }
+    }
+
+    private func sendDeletions(client: MacClient, host: String) async throws {
+        for id in library.pendingDeletes {
+            do {
+                try await client.delete(id: id, host: host)
+            } catch MacClientError.rejected(404, _) {
+                // Mac ji nezná, není co mazat.
+            }
+            library.confirmDeleted(id)
+        }
+    }
+
+    /// Stáhne z Macu, co se změnilo v druhém telefonu: nové nahrávky, donahrané verze, název, poznámky,
+    /// značky a smazání. Úpravy z tohoto telefonu, které Mac ještě nemá, mají přednost.
+    private func pull(client: MacClient, host: String) async throws {
+        let (rev, changes) = try await client.changes(since: library.cursor, host: host)
+        var complete = true
+        for remote in changes {
+            let id = remote.id
+            guard !library.pendingDeletes.contains(id) else { continue }
+            if let local = library.recording(id) {
+                if remote.deleted {
+                    // Smazaná v druhém telefonu. Když ji tady mezitím někdo změnil, zůstane a pošle se znovu.
+                    if local.needsSync || isBusy(id) { complete = complete && local.needsSync } else { library.removeLocal(id) }
+                    continue
+                }
+                if remote.sha256 != local.sha256, !local.needsUpload, remote.available {
+                    guard !isBusy(id) else {
+                        complete = false
+                        continue
+                    }
+                    do {
+                        let file = try await client.download(id: id, sha256: remote.sha256, host: host)
+                        try library.applyRemoteAudio(remote, audio: file)
+                    } catch MacClientError.rejected {
+                        complete = false
+                        continue
+                    }
+                }
+                library.mergeRemote(remote)
+            } else if !remote.deleted, remote.available {
+                do {
+                    let file = try await client.download(id: id, sha256: remote.sha256, host: host)
+                    try library.addRemote(remote, audio: file)
+                } catch MacClientError.rejected {
+                    complete = false
+                }
+            }
+        }
+        if complete { library.setCursor(rev) }
     }
 
     private func upload(_ recording: Recording, client: MacClient, host: String) async throws {

@@ -265,7 +265,7 @@ fun MainScreen(app: RecorderApp) {
                 onShare = { share(context, app, openedRecording) },
                 onToggleMark = { mark -> app.library.toggleMark(openedRecording.id, mark); app.sync.kick() },
                 onNotes = { text, send ->
-                    if (app.library[openedRecording.id]?.notes != text) app.library.setNotes(openedRecording.id, text)
+                    if (text != null && app.library[openedRecording.id]?.notes != text) app.library.setNotes(openedRecording.id, text)
                     if (send) app.sync.kick()
                 },
                 onDelete = { requestDelete(openedRecording) },
@@ -340,6 +340,7 @@ fun MainScreen(app: RecorderApp) {
 private fun delete(app: RecorderApp, r: Recording) {
     if (app.player.state.value.currentId == r.id) app.player.stop()
     app.library.delete(r.id)
+    app.sync.kick()
 }
 
 /** Pošle kopii s čitelným jménem (název nebo čas) přes systémové sdílení. */
@@ -624,12 +625,44 @@ private fun Detail(
     onAppend: () -> Unit,
     onShare: () -> Unit,
     onToggleMark: (Mark) -> Unit,
-    onNotes: (String, Boolean) -> Unit,
+    /** Text (null = beze změny) a jestli to hned poslat na Mac. */
+    onNotes: (String?, Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
     var title by remember(recording.id) { mutableStateOf(recording.title ?: "") }
     var notes by remember(recording.id) { mutableStateOf(recording.notes) }
+    // Hodnoty při otevření (nebo po změně z druhého telefonu); uloží se jen to, co tu někdo upravil.
+    var shownTitle by remember(recording.id) { mutableStateOf(title) }
+    var shownNotes by remember(recording.id) { mutableStateOf(notes) }
+    var editingTitle by remember { mutableStateOf(false) }
+    fun saveTitle() {
+        if (title != shownTitle) {
+            shownTitle = title
+            onRename(title)
+        }
+    }
+    fun saveNotes(send: Boolean) {
+        if (notes != shownNotes) {
+            shownNotes = notes
+            onNotes(notes, send)
+        } else if (send) {
+            onNotes(null, true)
+        }
+    }
+    // Změna z druhého telefonu, když se tady zrovna nepíše.
+    LaunchedEffect(recording.title) {
+        if (!editingTitle && title == shownTitle) {
+            title = recording.title ?: ""
+            shownTitle = title
+        }
+    }
     var writing by remember { mutableStateOf(false) }
+    LaunchedEffect(recording.notes) {
+        if (!writing && notes == shownNotes) {
+            notes = recording.notes
+            shownNotes = notes
+        }
+    }
     var picking by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val current = play.currentId == recording.id
@@ -639,14 +672,14 @@ private fun Detail(
     // Název a poznámky se uloží (a pošlou na Mac), když se detail zavře.
     DisposableEffect(recording.id) {
         onDispose {
-            onRename(title)
-            onNotes(notes, true)
+            saveTitle()
+            saveNotes(send = true)
         }
     }
     // Při psaní se poznámky ukládají průběžně, na Mac se pošlou, až psaní skončí.
     LaunchedEffect(notes) {
         delay(1000)
-        onNotes(notes, false)
+        saveNotes(send = false)
     }
 
     Column(
@@ -665,8 +698,11 @@ private fun Detail(
             textStyle = TextStyle(color = Palette.text, fontSize = 24.sp, fontWeight = FontWeight.SemiBold),
             cursorBrush = SolidColor(Palette.text),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { onRename(title) }),
-            modifier = Modifier.fillMaxWidth(),
+            keyboardActions = KeyboardActions(onDone = { saveTitle() }),
+            modifier = Modifier.fillMaxWidth().onFocusChanged { state ->
+                if (editingTitle && !state.isFocused) saveTitle()
+                editingTitle = state.isFocused
+            },
             decorationBox = { inner ->
                 if (title.isEmpty()) Text(Fmt.time(recording.created), color = Palette.tertiary, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
                 inner()
@@ -785,7 +821,7 @@ private fun Detail(
                 .heightIn(min = 160.dp)
                 .padding(top = 8.dp)
                 .onFocusChanged { state ->
-                    if (writing && !state.isFocused) onNotes(notes, true)
+                    if (writing && !state.isFocused) saveNotes(send = true)
                     writing = state.isFocused
                 },
             decorationBox = { inner ->

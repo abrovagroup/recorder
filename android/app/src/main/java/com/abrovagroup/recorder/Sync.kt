@@ -20,12 +20,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
 
 /**
- * Posílá čekající nahrávky na Mac: hned po uložení, při otevření aplikace a přes WorkManager,
- * kdykoli je síť (i když aplikace neběží). Nová nebo donahraná verze se pošle celá, přejmenovaná jen název.
+ * Synchronizace s Macem a přes něj s druhým telefonem: posílá čekající nahrávky a stahuje novinky.
+ * Hned po uložení, při otevření aplikace, každou minutu v popředí a přes WorkManager, kdykoli je síť
+ * (i když aplikace neběží). Nová nebo donahraná verze se pošle celá, jinak jen název, poznámky a značky.
  */
 class SyncEngine(private val context: Context, private val library: Library) {
     enum class Link { NOT_CONFIGURED, UNKNOWN, SEARCHING, ONLINE, OFFLINE, WRONG_CERTIFICATE, UNAUTHORIZED }
@@ -46,6 +48,8 @@ class SyncEngine(private val context: Context, private val library: Library) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     @Volatile
     private var host: String? = null
+    /** Nahrávky, které teď synchronizace nesmí smazat ani nahradit (právě se k nim nahrává). */
+    var isBusy: (String) -> Boolean = { false }
 
     private fun initialState() = client?.let { State(Link.UNKNOWN, it.config.name) } ?: State(Link.NOT_CONFIGURED)
 
@@ -75,6 +79,7 @@ class SyncEngine(private val context: Context, private val library: Library) {
 
     private suspend fun pass(client: MacClient): Boolean {
         var target = host
+        val reused = target != null
         if (target == null) {
             _state.update { if (it.link == Link.ONLINE) it else it.copy(link = Link.SEARCHING) }
             target = try {
@@ -88,13 +93,27 @@ class SyncEngine(private val context: Context, private val library: Library) {
                 return library.pending.isEmpty()
             }
             host = target
-        } else if (library.pending.isEmpty()) {
-            try {
-                client.ping(target)
-            } catch (e: Exception) {
-                host = null
-                return pass(client)
+        }
+
+        // Smazané v telefonu a novinky z Macu (z druhého telefonu). Zároveň ověří, že je Mac pořád k zastižení.
+        var pulled = true
+        try {
+            sendDeletions(client, target)
+            pulled = pull(client, target)
+        } catch (e: MacException) {
+            when (e.kind) {
+                MacException.Kind.UNAUTHORIZED, MacException.Kind.WRONG_CERTIFICATE -> {
+                    host = null
+                    _state.update { it.copy(link = if (e.kind == MacException.Kind.UNAUTHORIZED) Link.UNAUTHORIZED else Link.WRONG_CERTIFICATE) }
+                    return false
+                }
+                else -> pulled = false   // odeslání vlastních nahrávek to nebrzdí
             }
+        } catch (e: Exception) {
+            host = null
+            if (reused) return pass(client)   // Mac je možná na jiné adrese
+            _state.update { it.copy(link = Link.OFFLINE) }
+            return false
         }
         _state.update { it.copy(link = Link.ONLINE) }
 
@@ -141,7 +160,71 @@ class SyncEngine(private val context: Context, private val library: Library) {
             }
         }
         val failures = _state.value.failures
-        return library.pending.none { it.id !in failures }
+        return pulled && library.pending.none { it.id !in failures }
+    }
+
+    private fun sendDeletions(client: MacClient, host: String) {
+        for (id in library.pendingDeletes) {
+            try {
+                client.delete(id, host)
+            } catch (e: MacException) {
+                if (e.kind != MacException.Kind.REJECTED || e.status != 404) throw e   // 404: Mac ji nezná
+            }
+            library.confirmDeleted(id)
+        }
+    }
+
+    /**
+     * Stáhne z Macu, co se změnilo v druhém telefonu: nové nahrávky, donahrané verze, název, poznámky,
+     * značky a smazání. Úpravy z tohoto telefonu, které Mac ještě nemá, mají přednost. Vrací true, když je vše staženo.
+     */
+    private fun pull(client: MacClient, host: String): Boolean {
+        val (rev, changes) = client.changes(library.cursor, host)
+        var complete = true
+        for (remote in changes) {
+            val id = remote.id
+            if (id in library.pendingDeletes) continue
+            val local = library[id]
+            if (local != null) {
+                if (remote.deleted) {
+                    // Smazaná v druhém telefonu. Když ji tady mezitím někdo změnil, zůstane a pošle se znovu.
+                    if (local.needsSync) continue
+                    if (isBusy(id)) complete = false else library.removeLocal(id)
+                    continue
+                }
+                if (remote.sha256 != local.sha256 && !local.needsUpload && remote.available) {
+                    if (isBusy(id)) {
+                        complete = false
+                        continue
+                    }
+                    val file = File(context.cacheDir, "download-$id.m4a")
+                    try {
+                        client.download(id, remote.sha256, host, file)
+                        library.applyRemoteAudio(remote, file)
+                    } catch (e: MacException) {
+                        if (e.kind != MacException.Kind.REJECTED) throw e
+                        complete = false
+                        continue
+                    } finally {
+                        file.delete()
+                    }
+                }
+                library.mergeRemote(remote)
+            } else if (!remote.deleted && remote.available) {
+                val file = File(context.cacheDir, "download-$id.m4a")
+                try {
+                    client.download(id, remote.sha256, host, file)
+                    library.addRemote(remote, file)
+                } catch (e: MacException) {
+                    if (e.kind != MacException.Kind.REJECTED) throw e
+                    complete = false
+                } finally {
+                    file.delete()
+                }
+            }
+        }
+        if (complete) library.setCursor(rev)
+        return complete
     }
 
     private fun upload(recording: Recording, client: MacClient, host: String) {
@@ -181,8 +264,8 @@ class SyncEngine(private val context: Context, private val library: Library) {
 
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
+        // I když nic nečeká: stáhne novinky z iPhonu.
         val app = applicationContext as RecorderApp
-        if (app.library.pending.isEmpty()) return Result.success()
         return if (app.sync.runOnce()) Result.success() else Result.retry()
     }
 }

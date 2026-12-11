@@ -116,10 +116,33 @@ fun String.cleanTitle(): String? = trim().take(120).ifEmpty { null }
 class Library(private val dir: File) {
     private val _items = MutableStateFlow<List<Recording>>(emptyList())
     val items: StateFlow<List<Recording>> = _items
+    /** Stav synchronizace (bez přípony .json, ať se neplete s popisy nahrávek). */
+    private val stateFile = File(dir, "sync-state")
+    private val deletions = mutableSetOf<String>()
+    /** Smazané v telefonu, o kterých to Mac ještě neví. */
+    val pendingDeletes: Set<String>
+        @Synchronized get() = deletions.toSet()
+    /** Pořadové číslo poslední změny na Macu, kterou telefon zná (null = ještě nic). */
+    @Volatile
+    var cursor: Int? = null
+        private set
 
     init {
         dir.mkdirs()
         reload()
+        runCatching {
+            val o = JSONObject(stateFile.readText())
+            cursor = if (o.has("cursor")) o.getInt("cursor") else null
+            deletions += o.optJSONArray("deletions").strings()
+        }
+    }
+
+    private fun saveState() {
+        val o = JSONObject().put("deletions", JSONArray(deletions.toList()))
+        cursor?.let { o.put("cursor", it) }
+        val tmp = File(dir, "sync-state.tmp")
+        tmp.writeText(o.toString())
+        tmp.renameTo(stateFile)
     }
 
     @Synchronized
@@ -187,11 +210,85 @@ class Library(private val dir: File) {
         update(id) { it.copy(duration = duration, size = size, sha256 = sha) }
     }
 
+    /** Smazání v telefonu. Když nějakou verzi už má Mac, smaže ji i tam (do Smazané) a v druhém telefonu. */
     @Synchronized
     fun delete(id: String) {
+        if (get(id)?.uploadedSha != null) {
+            deletions += id
+            saveState()
+        }
+        removeLocal(id)
+    }
+
+    /** Smaže jen z tohoto telefonu (smazaná v druhém telefonu). */
+    @Synchronized
+    fun removeLocal(id: String) {
         meta(id).delete()
         audio(id).delete()
         _items.value = _items.value.filter { it.id != id }
+    }
+
+    /** Mac o smazání ví. */
+    @Synchronized
+    fun confirmDeleted(id: String) {
+        deletions -= id
+        saveState()
+    }
+
+    @Synchronized
+    fun setCursor(rev: Int) {
+        if (cursor == rev) return
+        cursor = rev
+        saveState()
+    }
+
+    /** Nahrávka z druhého telefonu: zvuk [audioFile] se přesune do knihovny. */
+    @Synchronized
+    fun addRemote(remote: RemoteRecording, audioFile: File) {
+        move(audioFile, audio(remote.id))
+        add(
+            Recording(
+                id = remote.id, created = remote.created, duration = remote.duration, size = remote.size,
+                sha256 = remote.sha256, title = remote.meta.title, marks = Mark.ordered(remote.meta.marks),
+                notes = remote.meta.notes, uploadedSha = remote.sha256, remoteMeta = remote.meta, remoteName = remote.file,
+            )
+        )
+    }
+
+    /** Donahraná verze z druhého telefonu nahradí zvuk. */
+    @Synchronized
+    fun applyRemoteAudio(remote: RemoteRecording, audioFile: File) {
+        replaceAudio(remote.id, audioFile, remote.duration, remote.size, remote.sha256)
+        update(remote.id) { it.copy(uploadedSha = remote.sha256) }
+    }
+
+    /**
+     * Název, poznámky a značky z Macu. Co se v tomhle telefonu od poslední synchronizace změnilo, zůstane
+     * (a pošle se na Mac); ostatní se převezme z Macu.
+     */
+    fun mergeRemote(remote: RemoteRecording) = update(remote.id) { r ->
+        val local = r.meta
+        val base = r.remoteMeta
+        val merged = if (base == null) local else Meta(
+            title = if (local.title == base.title) remote.meta.title else local.title,
+            notes = if (local.notes == base.notes) remote.meta.notes else local.notes,
+            marks = if (local.marks == base.marks) remote.meta.marks else local.marks,
+        )
+        r.copy(
+            title = merged.title,
+            notes = merged.notes,
+            marks = Mark.ordered(merged.marks),
+            remoteMeta = remote.meta,
+            remoteName = remote.file,
+            uploadedSha = if (r.sha256 == remote.sha256) remote.sha256 else r.uploadedSha,
+        )
+    }
+
+    private fun move(from: File, to: File) {
+        if (!from.renameTo(to)) {
+            from.copyTo(to, overwrite = true)
+            from.delete()
+        }
     }
 
     private fun write(recording: Recording) {

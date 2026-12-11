@@ -244,8 +244,10 @@ func run() async {
         let library = Library(directory: libraryDir)
         return (library, Sync(library: library, config: config(hosts: ["10.255.255.1", "localhost", "127.0.0.1"])))
     }
+    var ownIDs: [UUID] = []
     for (index, source) in [a, c].enumerated() {
         let recordingID = UUID()
+        ownIDs.append(recordingID)
         try! await MainActor.run {
             let target = library.audioURL(for: recordingID)
             try FileManager.default.copyItem(at: source, to: target)
@@ -254,17 +256,21 @@ func run() async {
                                       duration: 1, size: hash.size, sha256: hash.hex))
         }
     }
+    let own = ownIDs
     let pendingBefore = await MainActor.run { library.pending.count }
     check(pendingBefore == 2, "dvě nahrávky čekají")
     await sync.run()
-    let (pendingAfter, link, names) = await MainActor.run { (library.pending.count, sync.link, library.recordings.compactMap(\.remoteName)) }
+    let (pendingAfter, link, names) = await MainActor.run {
+        (library.pending.count, sync.link, own.compactMap { library.recording($0)?.remoteName })
+    }
     check(pendingAfter == 0 && link == .online, "synchronizace poslala obě nahrávky")
     check(files().count == before + 2 && names.count == 2, "na Macu přibyly dvě (\(names.joined(separator: ", ")))")
-    let reloaded = await MainActor.run { Library(directory: libraryDir).recordings }
-    check(reloaded.count == 2 && reloaded.allSatisfy(\.isOnMac), "stav nahrání přežije restart aplikace")
+    let (reloaded, total) = await MainActor.run { (Library(directory: libraryDir).recordings, library.recordings.count) }
+    check(reloaded.count == total && total == files().count && reloaded.allSatisfy(\.isOnMac),
+          "stav nahrání přežije restart aplikace, v telefonu je i všechno ostatní z Macu (\(total))")
 
     // Přejmenování v aplikaci → soubor na Macu se přejmenuje.
-    let first = await MainActor.run { library.recordings.last! }
+    let first = await MainActor.run { library.recording(own[0])! }
     let oldName = first.remoteName!
     await MainActor.run { library.rename(first.id, to: "  Schůzka s Petrem  ") }
     check(await MainActor.run { library.pending.count } == 1, "přejmenovaná nahrávka čeká na Mac")
@@ -308,6 +314,81 @@ func run() async {
           && tagNames(afterAppend.remoteName ?? "-") == ["Nápad"]
           && onMac == (try? Data(contentsOf: firstAudio)),
           "donahraná verze nahradí soubor na Macu, žádná kopie")
+
+    // --- Dva telefony téhož uživatele (iPhone a Android) se synchronizují přes Mac.
+    let (other, otherSync) = await MainActor.run { () -> (Library, Sync) in
+        let library = Library(directory: work.appendingPathComponent("other-phone"))
+        return (library, Sync(library: library, config: config()))
+    }
+    await otherSync.run()
+    let copied = await MainActor.run { other.recording(first.id) }
+    let sameAudio = await MainActor.run { (try? Data(contentsOf: other.audioURL(for: first.id))) == (try? Data(contentsOf: library.audioURL(for: first.id))) }
+    check(copied?.title == "Schůzka s Petrem a Janou" && copied?.notes == "Poznámka z telefonu" && copied?.marks == [.idea]
+          && copied?.needsSync == false && sameAudio,
+          "druhý telefon si stáhne nahrávky i s názvem, poznámkami a značkami")
+    let otherCount = await MainActor.run { other.recordings.count }
+    check(otherCount >= 2, "druhý telefon má všechny nahrávky z Macu (\(otherCount))")
+
+    // Souběžné úpravy: tady název, v druhém telefonu poznámky → obojí zůstane.
+    await MainActor.run {
+        library.rename(first.id, to: "Porada")
+        other.setNotes(first.id, "Doplněno v druhém telefonu")
+        other.toggleMark(first.id, .robot)
+    }
+    await otherSync.run()
+    await sync.run()
+    await otherSync.run()
+    let mergedHere = await MainActor.run { library.recording(first.id)! }
+    let mergedThere = await MainActor.run { other.recording(first.id)! }
+    check(mergedHere.title == "Porada" && mergedHere.notes == "Doplněno v druhém telefonu" && mergedHere.marks == [.idea, .robot]
+          && mergedThere.meta == mergedHere.meta && !mergedHere.needsSync && !mergedThere.needsSync,
+          "souběžné úpravy ze dvou telefonů se spojí (\(mergedThere.title ?? "-"), \(mergedThere.marks.map(\.rawValue)))")
+
+    // Nová nahrávka v druhém telefonu → objeví se tady.
+    let fromOther = UUID()
+    try! await MainActor.run {
+        let target = other.audioURL(for: fromOther)
+        try FileManager.default.copyItem(at: b, to: target)
+        let hash = try FileHash.sha256(of: target)
+        try other.add(Recording(id: fromOther, created: Date().addingTimeInterval(300), duration: 0.5, size: hash.size,
+                                sha256: hash.hex, title: "Z Androidu", marks: [.green], notes: "Ahoj"))
+    }
+    await otherSync.run()
+    await sync.run()
+    let arrived = await MainActor.run { library.recording(fromOther) }
+    check(arrived?.title == "Z Androidu" && arrived?.marks == [.green] && arrived?.notes == "Ahoj" && arrived?.needsSync == false,
+          "nová nahrávka z druhého telefonu se objeví i tady")
+
+    // Donahrání tady → druhý telefon dostane novou verzi.
+    let longerHere = work.appendingPathComponent("longer-here.m4a")
+    let arrivedAudio = await MainActor.run { library.audioURL(for: fromOther) }
+    _ = try? await AudioMerge.merge([arrivedAudio, a], into: longerHere)
+    let longerHash = try! FileHash.sha256(of: longerHere)
+    try! await MainActor.run {
+        try library.replaceAudio(fromOther, with: longerHere, duration: 1.5, size: longerHash.size, sha256: longerHash.hex)
+    }
+    await sync.run()
+    await otherSync.run()
+    let otherVersion = await MainActor.run { other.recording(fromOther) }
+    let otherData = await MainActor.run { try? Data(contentsOf: other.audioURL(for: fromOther)) }
+    let hereData = await MainActor.run { try? Data(contentsOf: library.audioURL(for: fromOther)) }
+    check(otherVersion?.sha256 == longerHash.hex && otherData == hereData && otherVersion?.needsSync == false
+          && otherVersion?.notes == "Ahoj",
+          "donahraná verze dorazí do druhého telefonu")
+
+    // Smazání v druhém telefonu → zmizí i tady, na Macu je ve Smazané.
+    let doomedName = await MainActor.run { library.recording(fromOther)?.remoteName ?? "-" }
+    await MainActor.run { other.delete(fromOther) }
+    await otherSync.run()
+    await sync.run()
+    let trash = folder.appendingPathComponent("Smazané")
+    let trashed = (try? fm.contentsOfDirectory(atPath: trash.path)) ?? []
+    check(await MainActor.run { library.recording(fromOther) == nil } && !files().contains(doomedName) && trashed.contains(doomedName)
+          && trashed.contains(notesName(doomedName)),
+          "smazání v druhém telefonu smaže i tady, na Macu je ve Smazané (\(trashed.joined(separator: ", ")))")
+    await sync.run()
+    check(await MainActor.run { library.recording(fromOther) == nil && other.recording(fromOther) == nil },
+          "smazaná se znovu nestáhne")
 
     // Popis z první verze aplikace (bez uploadedSHA) se načte jako nahraný.
     let legacyID = UUID()

@@ -24,14 +24,28 @@ final class AppModel {
         player = Player()
         sync = Sync(library: library, config: AppConfig.load())
         recorder.onSaved = { [weak self] _ in self?.sync.kick() }
+        sync.isBusy = { [weak recorder] id in recorder?.appendingTo == id }
         sync.startMonitoring()
     }
 
+    private var polling: Task<Void, Never>?
+
+    /// V popředí se každou minutu podívá na Mac, jestli druhý telefon nepřidal něco nového.
     func becameActive() {
         sync.resume()
+        polling?.cancel()
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { return }
+                self?.sync.kick()
+            }
+        }
     }
 
     func enteredBackground() {
+        polling?.cancel()
+        polling = nil
         scheduleRefresh()
     }
 
@@ -76,12 +90,12 @@ final class AppModel {
     func delete(_ recording: Recording) {
         if player.currentID == recording.id { player.stop() }
         library.delete(recording.id)
+        sync.kick()
     }
 
-    /// Když něco čeká na nahrání, požádá systém, aby aplikaci časem probudil na pozadí.
+    /// Požádá systém, aby aplikaci časem probudil na pozadí: poslat, co čeká, a stáhnout novinky z druhého telefonu.
     func scheduleRefresh() {
         #if os(iOS)
-        guard !library.pending.isEmpty else { return }
         let request = BGAppRefreshTaskRequest(identifier: AppModel.refreshTaskID)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         try? BGTaskScheduler.shared.submit(request)

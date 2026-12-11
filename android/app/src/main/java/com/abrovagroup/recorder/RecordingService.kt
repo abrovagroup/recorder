@@ -137,6 +137,7 @@ class RecorderApp : Application() {
         player = Player(this)
         sync = SyncEngine(this, library)
         recorder.onSaved = { sync.kick() }
+        sync.isBusy = { id -> recorder.ui.value.appendingTo == id }
         RecordingService.createChannel(this)
         recorder.restore()
         SyncEngine.schedulePeriodic(this)

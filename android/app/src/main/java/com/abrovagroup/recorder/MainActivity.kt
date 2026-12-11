@@ -11,6 +11,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val app get() = application as RecorderApp
@@ -22,6 +27,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Palette.surface.toArgb()),
         )
         handleLink(intent)
+        pollWhileVisible()
         setContent {
             MaterialTheme(colorScheme = scheme) {
                 MainScreen(app)
@@ -37,6 +43,18 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         app.sync.kick()
+    }
+
+    /** V popředí se každou minutu podívá na Mac, jestli iPhone nepřidal něco nového. */
+    private fun pollWhileVisible() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    delay(60_000)
+                    app.sync.kick()
+                }
+            }
+        }
     }
 
     /** recorder://setup?c=… ze stránky install-link.sh: uloží spojení s Macem. */

@@ -131,11 +131,32 @@ extension String {
 final class Library {
     let directory: URL
     private(set) var recordings: [Recording] = []
+    /// Smazané v telefonu, o kterých to Mac ještě neví.
+    private(set) var pendingDeletes: Set<UUID> = []
+    /// Pořadové číslo poslední změny na Macu, kterou telefon zná (nil = ještě nic).
+    private(set) var cursor: Int?
+
+    private struct SyncState: Codable {
+        var cursor: Int?
+        var deletions: [UUID]
+    }
 
     init(directory: URL) {
         self.directory = directory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         reload()
+        if let data = try? Data(contentsOf: stateURL), let state = try? JSONDecoder().decode(SyncState.self, from: data) {
+            cursor = state.cursor
+            pendingDeletes = Set(state.deletions)
+        }
+    }
+
+    /// Stav synchronizace (bez přípony .json, ať se neplete s popisy nahrávek).
+    private var stateURL: URL { directory.appendingPathComponent("sync-state") }
+
+    private func saveState() {
+        let state = SyncState(cursor: cursor, deletions: Array(pendingDeletes))
+        try? JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
     }
 
     nonisolated static func defaultDirectory() -> URL {
@@ -249,11 +270,70 @@ final class Library {
         }
     }
 
+    /// Smazání v telefonu. Když nějakou verzi už má Mac, smaže ji i tam (do Smazané) a v druhém telefonu.
     func delete(_ id: UUID) {
+        if recording(id)?.uploadedSHA != nil {
+            pendingDeletes.insert(id)
+            saveState()
+        }
+        removeLocal(id)
+    }
+
+    /// Smaže jen z tohoto telefonu (smazaná v druhém telefonu).
+    func removeLocal(_ id: UUID) {
         let fm = FileManager.default
         try? fm.removeItem(at: metaURL(for: id))
         try? fm.removeItem(at: audioURL(for: id))
         recordings.removeAll { $0.id == id }
+    }
+
+    /// Mac o smazání ví.
+    func confirmDeleted(_ id: UUID) {
+        pendingDeletes.remove(id)
+        saveState()
+    }
+
+    func setCursor(_ rev: Int) {
+        guard cursor != rev else { return }
+        cursor = rev
+        saveState()
+    }
+
+    /// Nahrávka z druhého telefonu: zvuk `audio` se přesune do knihovny.
+    func addRemote(_ remote: RemoteRecording, audio: URL) throws {
+        let target = audioURL(for: remote.id)
+        try? FileManager.default.removeItem(at: target)
+        try FileManager.default.moveItem(at: audio, to: target)
+        try add(Recording(id: remote.id, created: remote.created, duration: remote.duration, size: remote.size,
+                          sha256: remote.sha256, title: remote.meta.title, marks: Mark.ordered(remote.meta.marks),
+                          notes: remote.meta.notes, uploadedSHA: remote.sha256, remoteMeta: remote.meta,
+                          remoteName: remote.file, uploadedAt: Date()))
+    }
+
+    /// Donahraná verze z druhého telefonu nahradí zvuk.
+    func applyRemoteAudio(_ remote: RemoteRecording, audio: URL) throws {
+        try replaceAudio(remote.id, with: audio, duration: remote.duration, size: remote.size, sha256: remote.sha256)
+        update(remote.id) { $0.uploadedSHA = remote.sha256 }
+    }
+
+    /// Název, poznámky a značky z Macu. Co se v tomhle telefonu od poslední synchronizace změnilo, zůstane
+    /// (a pošle se na Mac); ostatní se převezme z Macu.
+    func mergeRemote(_ remote: RemoteRecording) {
+        update(remote.id) { r in
+            let local = r.meta
+            var merged = local
+            if let base = r.remoteMeta {
+                if local.title == base.title { merged.title = remote.meta.title }
+                if local.notes == base.notes { merged.notes = remote.meta.notes }
+                if local.marks == base.marks { merged.marks = remote.meta.marks }
+            }
+            r.title = merged.title
+            r.notes = merged.notes
+            r.marks = Mark.ordered(merged.marks)
+            r.remoteMeta = remote.meta
+            r.remoteName = remote.file
+            if r.sha256 == remote.sha256 { r.uploadedSHA = remote.sha256 }
+        }
     }
 
     private func write(_ recording: Recording) throws {

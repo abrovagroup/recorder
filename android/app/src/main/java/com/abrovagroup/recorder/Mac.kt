@@ -151,6 +151,50 @@ class MacClient(val config: MacConfig) {
         return host
     }
 
+    /** Změny na Macu od [since] (bez něj všechny nahrávky). Vrací nové pořadové číslo a nahrávky. Blokuje. */
+    fun changes(since: Int?, host: String): Pair<Int, List<RemoteRecording>> {
+        val connection = open(host, "/v1/recordings" + (since?.let { "?since=$it" } ?: ""), "GET", 20_000)
+        try {
+            val json = read(connection)
+            val list = json.optJSONArray("recordings") ?: throw MacException(MacException.Kind.BAD_RESPONSE, "Mac odpověděl nesrozumitelně.")
+            val items = (0 until list.length()).mapNotNull { list.optJSONObject(it)?.let(RemoteRecording::fromJson) }
+            return json.getInt("rev") to items
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Stáhne zvuk nahrávky do [target] a ověří kontrolní součet. Blokuje. */
+    fun download(id: String, sha: String, host: String, target: File) {
+        val connection = open(host, "/v1/recordings/$id", "GET", 60_000)
+        try {
+            val status = try {
+                connection.responseCode
+            } catch (e: javax.net.ssl.SSLException) {
+                if (certificateMismatch) throw MacException(MacException.Kind.WRONG_CERTIFICATE, "Certifikát Macu nesouhlasí.")
+                throw e
+            }
+            if (status != 200) read(connection)   // vyhodí chybu podle odpovědi
+            connection.inputStream.use { input -> target.outputStream().use { input.copyTo(it, 64 * 1024) } }
+            if (sha256(target).first != sha) {
+                target.delete()
+                throw MacException(MacException.Kind.REJECTED, "Nahrávka z Macu dorazila poškozená.", 422)
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Smazání v telefonu: Mac ji přesune do Smazané a druhý telefon ji smaže taky. 404 = Mac ji nezná. Blokuje. */
+    fun delete(id: String, host: String) {
+        val connection = open(host, "/v1/recordings/$id", "DELETE", 20_000)
+        try {
+            read(connection)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     /** Nahraje soubor. Vrací jméno, pod kterým ho Mac uložil, a jestli je pro Mac nový. Blokuje. */
     fun upload(file: File, recording: Recording, host: String, progress: (Double) -> Unit): UploadResult {
         val connection = open(host, "/v1/recordings/${recording.id}", "PUT", 60_000)
@@ -222,6 +266,41 @@ class MacClient(val config: MacConfig) {
             status == 401 -> throw MacException(MacException.Kind.UNAUTHORIZED, "Mac nepřijal klíč aplikace.", status)
             else -> throw MacException(MacException.Kind.REJECTED, json.optString("error").ifEmpty { "Mac odpověděl chybou $status." }, status)
         }
+    }
+}
+
+/** Nahrávka, jak ji zná Mac (pro druhý telefon). */
+data class RemoteRecording(
+    val id: String,
+    val created: Long,
+    val duration: Double,
+    val size: Long,
+    val sha256: String,
+    val meta: Meta,
+    /** Smazaná v jiném telefonu. */
+    val deleted: Boolean,
+    /** Soubor na Macu je a jde stáhnout. */
+    val available: Boolean,
+    val file: String,
+) {
+    companion object {
+        fun fromJson(o: JSONObject): RemoteRecording? = runCatching {
+            RemoteRecording(
+                id = o.getString("id").uppercase(),
+                created = Instant.parse(o.getString("created")).toEpochMilli(),
+                duration = o.optDouble("duration", 0.0),
+                size = o.optLong("size", 0),
+                sha256 = o.getString("sha256"),
+                meta = Meta(
+                    title = o.str("title")?.cleanTitle(),
+                    notes = o.optString("notes", ""),
+                    marks = Mark.ordered(o.optJSONArray("marks").strings()).map { it.id },
+                ),
+                deleted = o.optBoolean("deleted", false),
+                available = o.optBoolean("available", false),
+                file = o.optString("file", ""),
+            )
+        }.getOrNull()
     }
 }
 

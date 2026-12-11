@@ -122,6 +122,12 @@ struct Entry: Codable {
     var notes: String?
     /// Značky z telefonu (star, dollar, idea, computer, robot, red…); na Macu jako štítky Finderu.
     var marks: [String]?
+    /// Název přesně jak ho má telefon (`title` je očištěný pro jméno souboru).
+    var fullTitle: String?
+    /// Pořadové číslo poslední změny; telefony si podle něj stahují jen novinky.
+    var rev: Int?
+    /// Smazaná v telefonu: soubor je ve složce Smazané, telefony ji smažou taky.
+    var deleted: Bool?
 }
 
 /// Nahrávky ve složce a rejstřík (id z telefonu → soubor), aby opakované nahrání nevytvořilo kopii.
@@ -130,6 +136,10 @@ final class Store {
     let incoming: URL
     private let indexURL: URL
     private(set) var entries: [String: Entry] = [:]
+    /// Poslední pořadové číslo změny.
+    private(set) var rev = 0
+    /// Sem se přesunou nahrávky smazané v telefonu.
+    var trash: URL { folder.appendingPathComponent("Smazané", isDirectory: true) }
 
     private static let nameFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -153,6 +163,107 @@ final class Store {
             decoder.dateDecodingStrategy = .iso8601
             entries = (try? decoder.decode([String: Entry].self, from: data)) ?? [:]
         }
+        rev = entries.values.compactMap(\.rev).max() ?? 0
+        // Záznamy ze starší verze serveru dostanou pořadové číslo, aby je telefony uviděly.
+        let unnumbered = entries.filter { $0.value.rev == nil }.sorted { $0.value.created < $1.value.created }
+        for (id, var entry) in unnumbered {
+            rev += 1
+            entry.rev = rev
+            entries[id] = entry
+        }
+        if !unnumbered.isEmpty { save() }
+    }
+
+    private func bump(_ entry: inout Entry) {
+        rev += 1
+        entry.rev = rev
+    }
+
+    /// Název z telefonu tak, jak ho telefony zobrazují.
+    static func phoneTitle(_ raw: String?) -> String? {
+        guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return String(text.prefix(120))
+    }
+
+    /// Soubor nahrávky na Macu (u smazané ve složce Smazané).
+    func audioURL(_ entry: Entry) -> URL {
+        (entry.deleted == true ? trash : folder).appendingPathComponent(entry.file)
+    }
+
+    /// Volné jméno v libovolné složce: „jméno.m4a“, případně „jméno (2).m4a“.
+    private static func freeName(_ name: String, in directory: URL) -> String {
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var candidate = name
+        var n = 2
+        while FileManager.default.fileExists(atPath: directory.appendingPathComponent(candidate).path) {
+            candidate = "\(base) (\(n)).\(ext)"
+            n += 1
+        }
+        return candidate
+    }
+
+    /// Smazaná nahrávka, kterou telefon znovu mění nebo posílá: vrátí se ze složky Smazané.
+    private func restore(_ entry: inout Entry) {
+        guard entry.deleted == true else { return }
+        let fm = FileManager.default
+        let source = trash.appendingPathComponent(entry.file)
+        if fm.fileExists(atPath: source.path) {
+            let name = freeName(created: entry.created, title: entry.title)
+            if (try? fm.moveItem(at: source, to: folder.appendingPathComponent(name))) != nil {
+                try? fm.removeItem(at: trash.appendingPathComponent((entry.file as NSString).deletingPathExtension + ".txt"))
+                entry.file = name
+            }
+        }
+        entry.deleted = nil
+    }
+
+    /// Smazání v telefonu: nahrávka i poznámky se přesunou do Smazané, telefony ji smažou taky.
+    /// False, pokud Mac nahrávku nezná.
+    func delete(id: String) -> Bool {
+        guard var entry = entries[id] else { return false }
+        guard entry.deleted != true else { return true }
+        let fm = FileManager.default
+        let audio = folder.appendingPathComponent(entry.file)
+        if fm.fileExists(atPath: audio.path) {
+            try? fm.createDirectory(at: trash, withIntermediateDirectories: true)
+            let name = Store.freeName(entry.file, in: trash)
+            if (try? fm.moveItem(at: audio, to: trash.appendingPathComponent(name))) != nil {
+                let notes = notesURL(for: entry.file)
+                if fm.fileExists(atPath: notes.path) {
+                    try? fm.moveItem(at: notes, to: trash.appendingPathComponent((name as NSString).deletingPathExtension + ".txt"))
+                }
+                entry.file = name
+            }
+        }
+        entry.deleted = true
+        bump(&entry)
+        entries[id] = entry
+        save()
+        return true
+    }
+
+    /// Změny od `since` (bez něj všechno) pro telefony.
+    func changes(since: Int?) -> [[String: Any]] {
+        let fm = FileManager.default
+        return entries.filter { ($0.value.rev ?? 0) > (since ?? -1) }
+            .sorted { ($0.value.rev ?? 0) < ($1.value.rev ?? 0) }
+            .map { id, entry in
+                var item: [String: Any] = [
+                    "id": id,
+                    "created": isoParser.string(from: entry.created),
+                    "duration": entry.duration,
+                    "size": entry.size,
+                    "sha256": entry.sha256,
+                    "notes": entry.notes ?? "",
+                    "marks": entry.marks ?? [],
+                    "deleted": entry.deleted == true,
+                    "available": entry.deleted != true && fm.fileExists(atPath: folder.appendingPathComponent(entry.file).path),
+                    "file": entry.file,
+                    "rev": entry.rev ?? 0,
+                ]
+                if let title = entry.fullTitle ?? entry.title { item["title"] = title }
+                return item
+            }
     }
 
     func entry(for id: String) -> Entry? { entries[id] }
@@ -252,7 +363,8 @@ final class Store {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         var replaced = false
         let name: String
-        let previous = entries[id]
+        var previous = entries[id]
+        if previous != nil { restore(&previous!) }
         if let old = previous, fm.fileExists(atPath: folder.appendingPathComponent(old.file).path) {
             name = freeName(created: created, title: title, keeping: old.file)
             let oldURL = folder.appendingPathComponent(old.file)
@@ -266,8 +378,10 @@ final class Store {
         }
         stamp(folder.appendingPathComponent(name), created: created)
         // Poznámky a značky zůstanou z dřívější verze, telefon je případně pošle zvlášť.
-        let entry = Entry(file: name, sha256: sha256, size: size, created: created, duration: duration,
-                          received: Date(), title: Store.cleanTitle(title), notes: previous?.notes, marks: previous?.marks)
+        var entry = Entry(file: name, sha256: sha256, size: size, created: created, duration: duration,
+                          received: Date(), title: Store.cleanTitle(title), notes: previous?.notes, marks: previous?.marks,
+                          fullTitle: Store.phoneTitle(title))
+        bump(&entry)
         entries[id] = entry
         save()
         applyExtras(entry, previousFile: previous?.file)
@@ -278,6 +392,7 @@ final class Store {
     /// Když ji někdo na Macu smazal nebo přesunul, jen si všechno zapamatuje.
     func update(id: String, title: String?, notes: String? = nil, marks: [String]? = nil) throws -> Entry? {
         guard var entry = entries[id] else { return nil }
+        restore(&entry)
         let previousFile = entry.file
         let fm = FileManager.default
         let current = folder.appendingPathComponent(entry.file)
@@ -289,8 +404,10 @@ final class Store {
             }
         }
         entry.title = Store.cleanTitle(title)
+        entry.fullTitle = Store.phoneTitle(title)
         if let notes { entry.notes = notes.isEmpty ? nil : notes }
         if let marks { entry.marks = marks.isEmpty ? nil : Array(marks.prefix(20)) }
+        bump(&entry)
         entries[id] = entry
         save()
         applyExtras(entry, previousFile: previousFile)
@@ -464,6 +581,16 @@ final class Client {
         switch head.method {
         case "GET" where path == "/v1/ping":
             respond(200, ["ok": true, "name": computerName, "count": store.entries.count])
+        case "GET" where path == "/v1/recordings":
+            let since = query(head.path)["since"].flatMap { Int($0) }
+            respond(200, ["ok": true, "rev": store.rev, "recordings": store.changes(since: since)])
+        case "GET" where path.hasPrefix(prefix):
+            sendAudio(id: String(path.dropFirst(prefix.count)))
+        case "DELETE" where path.hasPrefix(prefix):
+            guard let uuid = UUID(uuidString: String(path.dropFirst(prefix.count))) else { return fail(400, "Špatné označení nahrávky.") }
+            guard store.delete(id: uuid.uuidString) else { return fail(404, "Mac tuhle nahrávku nemá.") }
+            log("\(peer): smazáno v telefonu, přesunuto do Smazané: \(store.entry(for: uuid.uuidString)?.file ?? "")")
+            respond(200, ["ok": true])
         case "PUT" where path.hasPrefix(prefix):
             beginUpload(head, id: String(path.dropFirst(prefix.count)), rest: rest)
         case "PATCH" where path.hasPrefix(prefix), "POST" where path.hasPrefix(prefix):   // POST: Android neumí PATCH
@@ -472,6 +599,67 @@ final class Client {
         default:
             fail(404, "Neznámá adresa.")
         }
+    }
+
+    private func query(_ path: String) -> [String: String] {
+        guard let q = path.split(separator: "?", maxSplits: 1).dropFirst().first else { return [:] }
+        var result: [String: String] = [:]
+        for pair in q.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 { result[String(kv[0])] = String(kv[1]).removingPercentEncoding }
+        }
+        return result
+    }
+
+    // MARK: Stažení zvuku (pro druhý telefon)
+
+    private func sendAudio(id rawID: String) {
+        guard let uuid = UUID(uuidString: rawID) else { return fail(400, "Špatné označení nahrávky.") }
+        guard let entry = store.entry(for: uuid.uuidString), entry.deleted != true else { return fail(404, "Mac tuhle nahrávku nemá.") }
+        let url = store.audioURL(entry)
+        guard let handle = try? FileHandle(forReadingFrom: url),
+              let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int64
+        else { return fail(404, "Soubor na Macu chybí.") }
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: audio/mp4\r\n"
+            + "Content-Length: \(size)\r\n"
+            + "X-Recorder-SHA256: \(entry.sha256)\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "Connection: close\r\n\r\n"
+        timer?.cancel()
+        arm(bodyTimeout)
+        var sent: Int64 = 0
+        func next() {
+            guard !closed else { try? handle.close(); return }
+            let chunk = (try? handle.read(upToCount: 256 * 1024)) ?? Data()
+            if chunk.isEmpty || sent >= size {
+                try? handle.close()
+                connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                                completion: .contentProcessed { [weak self] _ in self?.close() })
+                arm(10)
+                return
+            }
+            sent += Int64(chunk.count)
+            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+                guard let self, !self.closed else { try? handle.close(); return }
+                if error != nil {
+                    try? handle.close()
+                    self.close()
+                } else {
+                    self.arm(bodyTimeout)
+                    next()
+                }
+            })
+        }
+        connection.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] error in
+            guard let self, !self.closed else { try? handle.close(); return }
+            if error != nil {
+                try? handle.close()
+                self.close()
+            } else {
+                next()
+            }
+        })
     }
 
     private func beginUpload(_ head: RequestHead, id rawID: String, rest: Data) {
@@ -562,7 +750,8 @@ final class Client {
             // Stejná nahrávka podruhé (telefon nedostal odpověď): jen případně srovnat název.
             try? fm.removeItem(at: upload.temp)
             var file = existing.file
-            if Store.cleanTitle(upload.title) != existing.title, let renamed = try? store.update(id: upload.id, title: upload.title) {
+            if existing.deleted == true || Store.phoneTitle(upload.title) != (existing.fullTitle ?? existing.title),
+               let renamed = try? store.update(id: upload.id, title: upload.title) {
                 file = renamed.file
             }
             return respond(200, ["ok": true, "file": file, "duplicate": true])

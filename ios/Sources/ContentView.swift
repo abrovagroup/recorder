@@ -317,6 +317,9 @@ struct RecordingDetail: View {
     let id: UUID
     @State private var title = ""
     @State private var notes = ""
+    /// Hodnoty při otevření (nebo po změně z druhého telefonu); uloží se jen to, co tu někdo upravil.
+    @State private var shownTitle = ""
+    @State private var shownNotes = ""
     @State private var notesSave: Task<Void, Never>?
     @State private var confirmDelete = false
     @State private var detent = PresentationDetent.medium
@@ -377,7 +380,22 @@ struct RecordingDetail: View {
         .presentationDetents([.medium, .large], selection: $detent)
         .onAppear {
             title = recording.title ?? ""
+            shownTitle = title
             notes = recording.notes
+            shownNotes = notes
+        }
+        // Změna z druhého telefonu, když se tady zrovna nepíše.
+        .onChange(of: recording.title) { _, new in
+            if !editing, title == shownTitle {
+                title = new ?? ""
+                shownTitle = title
+            }
+        }
+        .onChange(of: recording.notes) { _, new in
+            if !writing, notes == shownNotes {
+                notes = new
+                shownNotes = new
+            }
         }
         .onDisappear {
             commit(recording)
@@ -435,15 +453,18 @@ struct RecordingDetail: View {
     }
 
     private func commit(_ recording: Recording) {
-        guard title.cleanedTitle != recording.title else { return }
-        model.rename(recording, to: title)
+        guard title != shownTitle else { return }
+        shownTitle = title
+        guard let current = model.library.recording(id), title.cleanedTitle != current.title else { return }
+        model.rename(current, to: title)
     }
 
     private func saveNotes(send: Bool) {
         notesSave?.cancel()
         notesSave = nil
         guard let current = model.library.recording(id) else { return }
-        if current.notes != notes {
+        if notes != shownNotes, current.notes != notes {
+            shownNotes = notes
             model.setNotes(id, notes, send: send)
         } else if send, current.needsMetaSync {
             model.sync.kick()
