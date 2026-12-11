@@ -49,18 +49,24 @@ data class MacConfig(val name: String, val port: Int, val token: String, val pin
                 pin = o.getString("pin").lowercase(Locale.ROOT),
                 hosts = (0 until list.length()).map { list.getString(it) },
             )
-        }.getOrNull()?.takeIf { it.token.length >= 32 && it.pin.length == 64 && it.hosts.isNotEmpty() }
+        }.getOrNull()?.takeIf { it.token.length >= 32 && it.pin.matches(Regex("[0-9a-f]{64}")) && it.hosts.isNotEmpty() }
 
-        /** Uloží nastavení z odkazu. Vrací ho, nebo null, když odkaz nesedí. */
-        fun fromLink(context: Context, uri: Uri): MacConfig? {
+        /**
+         * Nastavení z odkazu (bez uložení). Odkaz může otevřít kterákoli aplikace nebo stránka, proto se uloží
+         * až po potvrzení v aplikaci ([save]). Null, když odkaz nesedí.
+         */
+        fun fromLink(uri: Uri): Pair<MacConfig, String>? {
             if (uri.scheme != "recorder" || uri.host != "setup") return null
             val raw = uri.getQueryParameter("c") ?: return null
             val json = runCatching {
                 String(Base64.decode(raw, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP), Charsets.UTF_8)
             }.getOrNull() ?: return null
             val config = parse(json) ?: return null
+            return config to json
+        }
+
+        fun save(context: Context, json: String) {
             prefs(context).edit().putString(KEY, json).apply()
-            return config
         }
     }
 }
@@ -284,9 +290,15 @@ data class RemoteRecording(
     val file: String,
 ) {
     companion object {
+        private val hex64 = Regex("[0-9a-f]{64}")
+
+        /** Id i kontrolní součet se ověří: id je jméno souboru v telefonu, nic jiného než UUID projít nesmí. */
         fun fromJson(o: JSONObject): RemoteRecording? = runCatching {
+            val id = java.util.UUID.fromString(o.getString("id")).toString().uppercase()
+            require(id.equals(o.getString("id"), ignoreCase = true))
+            require(hex64.matches(o.getString("sha256")))
             RemoteRecording(
-                id = o.getString("id").uppercase(),
+                id = id,
                 created = Instant.parse(o.getString("created")).toEpochMilli(),
                 duration = o.optDouble("duration", 0.0),
                 size = o.optLong("size", 0),

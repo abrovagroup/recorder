@@ -25,7 +25,8 @@ fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/recorder-android.XXXXXX")
 TOKEN=$(openssl rand -hex 12)
-DIR="$WORK/$TOKEN"
+# Ven se nabízí jen složka www s náhodnou cestou; záznam přístupů a skripty leží mimo ni.
+DIR="$WORK/www/$TOKEN"
 mkdir -p "$DIR"
 PY=""
 cleanup() {
@@ -87,7 +88,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 root, port = sys.argv[1], int(sys.argv[2])
 http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Handler, directory=root)).serve_forever()
 EOF
-python3 -I "$WORK/server.py" "$WORK" "$LPORT" > "$WORK/access.log" 2>&1 &
+python3 -I "$WORK/server.py" "$WORK/www" "$LPORT" > "$WORK/access.log" 2>&1 &
 PY=$!
 tailscale serve --yes --https="$PORT" "http://127.0.0.1:$LPORT" > "$WORK/serve.log" 2>&1 &
 sleep 2

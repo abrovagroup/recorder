@@ -347,7 +347,7 @@ private fun delete(app: RecorderApp, r: Recording) {
 private fun share(context: Context, app: RecorderApp, r: Recording) {
     val dir = File(context.cacheDir, "share").apply { mkdirs() }
     dir.listFiles()?.forEach { it.delete() }
-    val name = r.displayTitle.replace(Regex("[/\\\\:]"), " ").trim().ifEmpty { "Nápad" }
+    val name = r.displayTitle.replace(Regex("[/\\\\:]"), " ").trim().take(100).ifEmpty { "Nápad" }
     val copy = File(dir, "$name.m4a")
     app.library.audio(r.id).copyTo(copy, overwrite = true)
     val uri = FileProvider.getUriForFile(context, "com.abrovagroup.recorder.files", copy)

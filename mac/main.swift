@@ -25,8 +25,10 @@ import SystemConfiguration
 let queue = DispatchQueue(label: "recorder.server")
 let maxBody: Int64 = 4 * 1024 * 1024 * 1024
 let maxHead = 32 * 1024
-let maxClients = 32
-let headTimeout: TimeInterval = 15
+let maxClients = 64
+/// Nejvýš tolik spojení najednou z jedné adresy (telefon zkouší několik adres Macu souběžně).
+let maxClientsPerPeer = 8
+let headTimeout: TimeInterval = 10
 let bodyTimeout: TimeInterval = 60
 
 // MARK: - Záznam
@@ -281,7 +283,10 @@ final class Store {
         }
         text = text.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
         while text.hasPrefix(".") { text.removeFirst() }
-        text = String(text.prefix(80)).trimmingCharacters(in: .whitespaces)
+        text = String(text.prefix(80))
+        // Jméno souboru smí mít nejvýš 255 bajtů: název nejvýš 150 bajtů UTF-8 (emoji a diakritika mají víc bajtů).
+        while text.utf8.count > 150 { text.removeLast() }
+        text = text.trimmingCharacters(in: .whitespaces)
         return text.isEmpty ? nil : text
     }
 
@@ -366,10 +371,16 @@ final class Store {
         var previous = entries[id]
         if previous != nil { restore(&previous!) }
         if let old = previous, fm.fileExists(atPath: folder.appendingPathComponent(old.file).path) {
-            name = freeName(created: created, title: title, keeping: old.file)
+            let wanted = freeName(created: created, title: title, keeping: old.file)
             let oldURL = folder.appendingPathComponent(old.file)
             _ = try fm.replaceItemAt(oldURL, withItemAt: temp)
-            if name != old.file { try fm.moveItem(at: oldURL, to: folder.appendingPathComponent(name)) }
+            // Obsah už je nový: když přejmenování selže, zůstane staré jméno, ale rejstřík musí sedět s obsahem.
+            if wanted != old.file, (try? fm.moveItem(at: oldURL, to: folder.appendingPathComponent(wanted))) == nil {
+                log("Přejmenování \(old.file) na \(wanted) selhalo, zůstává staré jméno")
+                name = old.file
+            } else {
+                name = wanted
+            }
             replaced = true
         } else {
             // Nová, nebo ji někdo na Macu smazal či přesunul: uloží se znovu.
@@ -489,16 +500,34 @@ func hex(_ digest: SHA256.Digest) -> String {
 final class Registry {
     static let shared = Registry()
     private var clients: [ObjectIdentifier: Client] = [:]
+    private var rejectedLogged: [String: Date] = [:]
     var count: Int { clients.count }
+    func count(from peer: String) -> Int { clients.values.filter { $0.peer == peer }.count }
     func add(_ c: Client) { clients[ObjectIdentifier(c)] = c }
     func remove(_ c: Client) { clients.removeValue(forKey: ObjectIdentifier(c)) }
+
+    /// Špatný klíč se zapíše nejvýš jednou za minutu z jedné adresy, aby záznam nešlo zahltit.
+    func logRejected(_ peer: String) {
+        let now = Date()
+        if let last = rejectedLogged[peer], now.timeIntervalSince(last) < 60 { return }
+        if rejectedLogged.count > 1000 { rejectedLogged.removeAll() }
+        rejectedLogged[peer] = now
+        log("\(peer): špatný klíč")
+    }
+}
+
+func peerName(_ endpoint: NWEndpoint) -> String {
+    switch endpoint {
+    case .hostPort(let host, _): return "\(host)"
+    default: return "\(endpoint)"
+    }
 }
 
 final class Client {
     private let connection: NWConnection
     private let store: Store
     private let token: [UInt8]
-    private let peer: String
+    let peer: String
     private var buffer = Data()
     private var timer: DispatchWorkItem?
     private var closed = false
@@ -521,10 +550,7 @@ final class Client {
         self.connection = connection
         self.store = store
         self.token = token
-        switch connection.endpoint {
-        case .hostPort(let host, _): peer = "\(host)"
-        default: peer = "\(connection.endpoint)"
-        }
+        peer = peerName(connection.endpoint)
     }
 
     func start() {
@@ -573,7 +599,7 @@ final class Client {
         guard let head = parseHead(data) else { return fail(400, "Nesrozumitelný požadavek.") }
         let auth = head.headers["authorization"] ?? ""
         guard auth.hasPrefix("Bearer "), constantTimeEqual(Array(auth.dropFirst(7).utf8), token) else {
-            log("\(peer): špatný klíč")
+            Registry.shared.logRejected(peer)
             return fail(401, "Špatný klíč.")
         }
         let path = head.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? head.path
@@ -853,6 +879,12 @@ final class Client {
 setvbuf(stdout, nil, _IOLBF, 0)
 signal(SIGPIPE, SIG_IGN)
 
+// Záznam (stdout z LaunchAgentu) nesmí růst donekonečna: nad 10 MB se při startu vyprázdní.
+let logFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Recorder/server.log")
+if let size = (try? FileManager.default.attributesOfItem(atPath: logFile.path))?[.size] as? Int, size > 10 * 1024 * 1024 {
+    truncate(logFile.path, 0)
+}
+
 let config = loadConfig()
 let store = Store(folder: config.folder, support: config.support)
 
@@ -877,7 +909,7 @@ do {
     exit(1)
 }
 listener.newConnectionHandler = { connection in
-    guard Registry.shared.count < maxClients else {
+    guard Registry.shared.count < maxClients, Registry.shared.count(from: peerName(connection.endpoint)) < maxClientsPerPeer else {
         connection.cancel()
         return
     }

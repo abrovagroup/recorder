@@ -7,7 +7,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -31,6 +38,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = scheme) {
                 MainScreen(app)
+                pendingSetup?.let { (config, json) -> SetupDialog(config, json) }
             }
         }
     }
@@ -57,18 +65,58 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** recorder://setup?c=… ze stránky install-link.sh: uloží spojení s Macem. */
+    /** Odkaz na propojení, který čeká na potvrzení. */
+    private var pendingSetup by mutableStateOf<Pair<MacConfig, String>?>(null)
+
+    /**
+     * recorder://setup?c=… ze stránky install-link.sh nebo z install-usb.sh. Odkaz může otevřít kdokoli
+     * (jiná aplikace, webová stránka), proto se spojení uloží až po potvrzení.
+     */
     private fun handleLink(intent: Intent?) {
         val uri = intent?.data ?: return
         if (uri.scheme != "recorder") return
-        val config = MacConfig.fromLink(this, uri)
-        if (config == null) {
+        val parsed = MacConfig.fromLink(uri)
+        if (parsed == null) {
             Toast.makeText(this, "Odkaz pro propojení s Macem je neplatný.", Toast.LENGTH_LONG).show()
         } else {
-            app.sync.configure(config)
-            Toast.makeText(this, "Propojeno s ${config.name}", Toast.LENGTH_SHORT).show()
+            pendingSetup = parsed
         }
         setIntent(Intent(this, MainActivity::class.java))
+    }
+
+    @Composable
+    private fun SetupDialog(config: MacConfig, json: String) {
+        val current = MacConfig.load(this)
+        val otherMac = current != null && current.pin != config.pin
+        AlertDialog(
+            onDismissRequest = { pendingSetup = null },
+            containerColor = Palette.surface,
+            title = { Text(if (otherMac) "Přepojit na jiný Mac?" else "Propojit s ${config.name}?") },
+            text = {
+                Text(
+                    buildString {
+                        if (otherMac) {
+                            append("Recorder je teď propojený s ${current!!.name}. Tenhle odkaz patří jinému počítači ")
+                            append("a nahrávky by se posílaly tam. Potvrď, jen když odkaz pochází z tvého Macu.\n\n")
+                        } else {
+                            append("Nahrávky se budou posílat na tento Mac. Potvrď, jen když odkaz pochází z tvého Macu.\n\n")
+                        }
+                        append("Název: ${config.name}\n")
+                        append("Adresy: ${config.hosts.joinToString(", ")}\n")
+                        append("Otisk certifikátu: ${config.pin.take(16)}…")
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    MacConfig.save(this, json)
+                    app.sync.configure(config)
+                    pendingSetup = null
+                    Toast.makeText(this, "Propojeno s ${config.name}", Toast.LENGTH_SHORT).show()
+                }) { Text(if (otherMac) "Přepojit" else "Propojit", color = if (otherMac) Palette.record else Palette.text) }
+            },
+            dismissButton = { TextButton(onClick = { pendingSetup = null }) { Text("Zrušit") } },
+        )
     }
 
     private val scheme = darkColorScheme(

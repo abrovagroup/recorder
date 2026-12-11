@@ -60,9 +60,11 @@ setup_link() {
   TSDNS=$(tailscale status --self --json 2>/dev/null | plutil -extract Self.DNSName raw -o - - 2>/dev/null || true)
   add_host "${TSDNS%.}"
   echo "Mac: $NAME, port $PORT_MAC, adresy:$HOSTS" >&2
-  python3 -I - "$NAME" "$PORT_MAC" "$TOKEN_MAC" "$PIN" $HOSTS <<'PY'
-import base64, json, sys
-name, port, token, pin, *hosts = sys.argv[1:]
+  # Klíč přes proměnnou prostředí, ne v příkazové řádce (tu vidí v `ps` i jiní uživatelé Macu).
+  REC_SETUP_TOKEN=$TOKEN_MAC python3 -I - "$NAME" "$PORT_MAC" "$PIN" $HOSTS <<'PY'
+import base64, json, os, sys
+name, port, pin, *hosts = sys.argv[1:]
+token = os.environ["REC_SETUP_TOKEN"]
 data = json.dumps({"name": name, "port": int(port), "token": token, "pin": pin, "hosts": hosts}, ensure_ascii=False)
 print("recorder://setup?c=" + base64.urlsafe_b64encode(data.encode()).decode().rstrip("="))
 PY

@@ -23,7 +23,7 @@ if [ "${1:-}" = "--remove" ]; then
 fi
 
 mkdir -p "$SUPPORT" "$LOGS"
-chmod 700 "$SUPPORT"
+chmod 700 "$SUPPORT" "$LOGS"   # záznam obsahuje názvy nahrávek
 
 # 1) Klíč a certifikát. Vytvoří se jen jednou, aplikace v telefonu má jejich otisk.
 if [ ! -f "$SUPPORT/config.json" ]; then
@@ -34,8 +34,9 @@ if [ ! -f "$SUPPORT/config.json" ]; then
       -addext "extendedKeyUsage=serverAuth" -addext "keyUsage=digitalSignature" 2>/dev/null
     PASS=$(openssl rand -hex 24)
     TOKEN=$(openssl rand -hex 32)
-    openssl pkcs12 -export -inkey "$SUPPORT/key.pem" -in "$SUPPORT/cert.pem" -name "Recorder" \
-      -out "$SUPPORT/identity.p12" -passout "pass:$PASS"
+    # Heslo přes proměnnou prostředí, ne v příkazové řádce (tu vidí v `ps` i jiní uživatelé Macu).
+    REC_P12_PASS=$PASS openssl pkcs12 -export -inkey "$SUPPORT/key.pem" -in "$SUPPORT/cert.pem" -name "Recorder" \
+      -out "$SUPPORT/identity.p12" -passout env:REC_P12_PASS
     rm -f "$SUPPORT/key.pem"
     printf '{"port":7723,"token":"%s","p12Password":"%s","folder":"~/Documents/Recorder"}\n' "$TOKEN" "$PASS" > "$SUPPORT/config.json"
   )
