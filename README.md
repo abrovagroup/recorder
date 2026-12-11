@@ -14,6 +14,7 @@ Záznamník nápadů a myšlenek pro iPhone a Android. Velké kulaté tlačítko
 - **Sdílení** nahrávky (AirDrop, Zprávy, Mail…), mazání (nahrávku, která ještě není na Macu, smaže až po potvrzení).
 - **iPhone: zkratka „Nahrát nápad“** pro Akční tlačítko, Zkratky a Siri („Nahraj nápad v Recorderu“). Otevře aplikaci a rovnou nahrává.
 - **Android: notifikace** s Pozastavit / Pokračovat / Uložit, dokud je nahrávka rozpracovaná.
+- **iPhone a Android jsou synchronizované** (přes Mac): co se nahraje, donahraje, přejmenuje, popíše nebo označí v jednom telefonu, objeví se i ve druhém. Smazání v jednom telefonu smaže nahrávku i ve druhém, na Macu se přesune do složky **Smazané**.
 
 Odesílání na Mac je tiché: nahrávka, která už je na Macu, nemá žádnou značku. Malá šipka nahoru znamená, že čeká, kroužek, že se právě posílá. Nad tlačítkem se objeví jeden řádek jen tehdy, když něco čeká nebo Mac něco odmítl. Klepnutím se to zkusí hned.
 
@@ -35,7 +36,13 @@ Odesílání na Mac:
 - Poznámky a značky jdou z telefonu na Mac, opačně ne: úprava `.txt` nebo štítků na Macu se při další změně v telefonu přepíše.
 - Posílá se po uložení, po přejmenování, při otevření aplikace a při změně sítě. Když Mac neodpovídá, znovu po 5 s, 10 s, 20 s… nejvýš po 5 minutách. iPhone si na pozadí občas řekne systému o probuzení, Android posílá přes WorkManager, kdykoli je síť, i když aplikace neběží.
 - Mac ověří kontrolní součet (SHA-256), poškozenou nahrávku odmítne a telefon ji pošle znovu. Opakované poslání stejné verze nevytvoří kopii.
-- Smazání v telefonu na Macu nic nemaže.
+- Smazání v telefonu: když ji Mac má, přesune ji i s poznámkami do `Recorder/Smazané` a druhý telefon ji smaže taky. Kdyby ji druhý telefon mezitím změnil (donahrál, upravil), zůstane a vrátí se.
+
+Synchronizace mezi telefony:
+
+- Mac je společné úložiště obou telefonů. Každá změna na něm dostane pořadové číslo a telefon si stahuje jen změny od posledního čísla, které zná: nové nahrávky, donahrané verze, název, poznámky, značky a smazání. Zvuk se stahuje s kontrolou SHA-256.
+- Úpravy z obou telefonů se slučují po polích: co se v tomhle telefonu od poslední synchronizace změnilo, zůstane a pošle se na Mac, zbytek se převezme. Když se v obou telefonech změní totéž pole (třeba poznámky u téže nahrávky), vyhraje telefon, který je pošle později.
+- Kontroluje se při otevření aplikace, každou minutu, dokud je aplikace v popředí, po každé změně a na pozadí (Android přes WorkManager zhruba po čtvrthodině, iPhone, když ho systém probudí).
 
 ## Zabezpečení
 
@@ -92,7 +99,7 @@ Trvalý podpisový klíč je v `~/Library/Application Support/Recorder/android-r
 ios/Tests/run.sh
 ```
 
-Spustí server se zkušebním certifikátem na portu 7798 a proti němu síťovou část aplikace pro iPhone: skládání úseků (i s poškozeným úsekem po pádu), závod adres, nahrání a jméno souboru, název v jménu souboru (s diakritikou, bez `/` a `:`), přejmenování a smazání názvu, nahrazení donahrané nahrávky, poznámky v `.txt` a značky jako štítky Finderu (i po přejmenování a donahrání), opakované nahrání, dvě nahrávky v jedné minutě, poškozený přenos, 20 MB, špatný klíč, cizí certifikát, vypnutý Mac, synchronizaci knihovny včetně přejmenování, poznámek, značek a donahrání, načtení nahrávek z dřívějších verzí aplikace. Nakonec přeloží celou aplikaci jako Mac Catalyst, takže chyby v kódu pro iPhone se ukážou ještě před GitHubem.
+Spustí server se zkušebním certifikátem na portu 7798 a proti němu síťovou část aplikace pro iPhone: skládání úseků (i s poškozeným úsekem po pádu), závod adres, nahrání a jméno souboru, název v jménu souboru (s diakritikou, bez `/` a `:`), přejmenování a smazání názvu, nahrazení donahrané nahrávky, poznámky v `.txt` a značky jako štítky Finderu (i po přejmenování a donahrání), opakované nahrání, dvě nahrávky v jedné minutě, poškozený přenos, 20 MB, špatný klíč, cizí certifikát, vypnutý Mac, synchronizaci knihovny včetně přejmenování, poznámek, značek a donahrání, dva telefony proti jednomu Macu (stažení nahrávek z druhého telefonu, souběžné úpravy, donahrání, smazání), načtení nahrávek z dřívějších verzí aplikace. Nakonec přeloží celou aplikaci jako Mac Catalyst, takže chyby v kódu pro iPhone se ukážou ještě před GitHubem.
 
 ## Protokol
 
@@ -102,6 +109,9 @@ HTTPS, každý požadavek s hlavičkou `Authorization: Bearer <klíč>`.
 | --- | --- |
 | `GET /v1/ping` | `{"ok":true,"name":"…","count":n}` |
 | `PUT /v1/recordings/<uuid>`, tělo m4a, hlavičky `X-Recorder-SHA256`, `X-Recorder-Created` (ISO 8601), `X-Recorder-Duration`, volitelně `X-Recorder-Title` (UTF-8, procentově kódovaný) | `201` nová, `200 "replaced":true` donahraná (Mac nahradí obsah), `200 "duplicate":true` tuhle verzi už má; vždy `"file":"…"` |
+| `GET /v1/recordings?since=<n>` (bez `since` všechny) | `{"ok":true,"rev":m,"recordings":[{"id","created","duration","size","sha256","title","notes","marks","deleted","available","file","rev"}]}`, změny s pořadovým číslem větším než `n` |
+| `GET /v1/recordings/<uuid>` | zvuk (`audio/mp4`, hlavička `X-Recorder-SHA256`), `404` smazaná nebo chybí |
+| `DELETE /v1/recordings/<uuid>` | `200` přesunuto do Smazané, `404` Mac ji nezná |
 | `PATCH` (nebo `POST`) `/v1/recordings/<uuid>`, tělo `{"title":"…","notes":"…","marks":["star","red"]}` (bez `notes` nebo `marks` = beze změny), nejvýš 1 MB | `200 {"ok":true,"file":"…"}` uloženo (soubor přejmenovaný podle názvu, poznámky v `.txt`, značky jako štítky Finderu), `404` Mac ji nezná (telefon ji pak pošle celou) |
 
 Značky: `star`, `dollar`, `idea`, `computer`, `robot`, `red`, `yellow`, `green`, `blue`, `purple`.
