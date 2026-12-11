@@ -44,6 +44,18 @@ func files() -> [String] {
     ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted()
 }
 
+func tagNames(_ name: String) -> [String] {
+    ((try? folder.appendingPathComponent(name).resourceValues(forKeys: [.tagNamesKey]))?.tagNames ?? []).sorted()
+}
+
+func notesName(_ name: String) -> String {
+    (name as NSString).deletingPathExtension + ".txt"
+}
+
+func titleOnly(_ title: String?) -> RecordingMeta {
+    RecordingMeta(title: title, notes: "", marks: [])
+}
+
 func meta(for url: URL, id: UUID = UUID(), created: Date) throws -> UploadMeta {
     let hash = try FileHash.sha256(of: url)
     return UploadMeta(id: id, created: created, duration: 3.5, sha256: hash.hex)
@@ -99,7 +111,9 @@ func run() async {
     let upload = try! meta(for: merged, id: id, created: created)
     let progress = ProgressBox()
     do {
-        let name = try await client.upload(file: merged, meta: upload, host: "127.0.0.1") { progress.set($0) }
+        let result = try await client.upload(file: merged, meta: upload, host: "127.0.0.1") { progress.set($0) }
+        let name = result.file
+        check(result.isNew, "Mac pozná novou nahrávku")
         let local = DateFormatter()
         local.dateFormat = "yyyy-MM-dd HH.mm"
         check(name == "\(local.string(from: created)).m4a", "nahrání, jméno podle času nahrávky (\(name))")
@@ -115,14 +129,14 @@ func run() async {
 
     do {
         let again = try await client.upload(file: merged, meta: upload, host: "127.0.0.1") { _ in }
-        check(files().count == 1 && again == files().first, "opakované nahrání nevytvoří kopii")
+        check(files().count == 1 && again.file == files().first && !again.isNew, "opakované nahrání nevytvoří kopii")
     } catch {
         check(false, "opakované nahrání: \(error)")
     }
 
     do {
         let second = try meta(for: single, created: created)
-        let name = try await client.upload(file: single, meta: second, host: "127.0.0.1") { _ in }
+        let name = try await client.upload(file: single, meta: second, host: "127.0.0.1") { _ in }.file
         check(name.hasSuffix(" (2).m4a"), "dvě nahrávky ve stejné minutě (\(name))")
     } catch {
         check(false, "druhá nahrávka: \(error)")
@@ -131,28 +145,50 @@ func run() async {
     do {
         var titled = try meta(for: c, created: created)
         titled.title = "Nápad na web: verze 2/3"
-        let name = try await client.upload(file: c, meta: titled, host: "127.0.0.1") { _ in }
+        let name = try await client.upload(file: c, meta: titled, host: "127.0.0.1") { _ in }.file
         check(name.hasSuffix(" Nápad na web verze 2 3.m4a"), "název v jménu souboru, bez / a : (\(name))")
-        let renamedName = try await client.rename(id: titled.id, title: "Úplně jiný název", host: "127.0.0.1")
+        let renamedName = try await client.updateMeta(id: titled.id, meta: titleOnly("Úplně jiný název"), host: "127.0.0.1")
         check(renamedName.hasSuffix(" Úplně jiný název.m4a") && files().contains(renamedName) && !files().contains(name),
               "přejmenování na Macu (\(renamedName))")
-        let cleared = try await client.rename(id: titled.id, title: nil, host: "127.0.0.1")
+        let cleared = try await client.updateMeta(id: titled.id, meta: titleOnly(nil), host: "127.0.0.1")
         check(!cleared.contains("název") && files().contains(cleared), "smazaný název vrátí jméno jen s datem (\(cleared))")
-        _ = try await client.rename(id: titled.id, title: "Zpátky", host: "127.0.0.1")
+        _ = try await client.updateMeta(id: titled.id, meta: titleOnly("Zpátky"), host: "127.0.0.1")
         // Stejné id, jiný obsah (donahráno v telefonu): Mac nahradí soubor, jméno zůstane.
         let count = files().count
         var longer = try meta(for: merged, id: titled.id, created: created)
         longer.title = "Zpátky"
-        let replacedName = try await client.upload(file: merged, meta: longer, host: "127.0.0.1") { _ in }
-        check(replacedName.hasSuffix(" Zpátky.m4a") && files().count == count
+        let replaced = try await client.upload(file: merged, meta: longer, host: "127.0.0.1") { _ in }
+        let replacedName = replaced.file
+        check(replacedName.hasSuffix(" Zpátky.m4a") && files().count == count && !replaced.isNew
               && (try? Data(contentsOf: folder.appendingPathComponent(replacedName))) == (try? Data(contentsOf: merged)),
               "donahraná nahrávka nahradí soubor (\(replacedName))")
         do {
-            _ = try await client.rename(id: UUID(), title: "x", host: "127.0.0.1")
+            _ = try await client.updateMeta(id: UUID(), meta: titleOnly("x"), host: "127.0.0.1")
             check(false, "přejmenování neznámé nahrávky")
         } catch MacClientError.rejected(let status, _) {
             check(status == 404, "přejmenování neznámé nahrávky: 404")
         }
+
+        // Poznámky → „<jméno>.txt“ vedle nahrávky, značky → štítky Finderu.
+        let notesText = "Zavolat Petrovi\nve čtvrtek: cena 2/3"
+        let noted = try await client.updateMeta(id: titled.id, meta: RecordingMeta(title: "Zpátky", notes: notesText, marks: ["star", "red", "nesmysl"]),
+                                                host: "127.0.0.1")
+        let txt = notesName(noted)
+        let written = try? String(contentsOf: folder.appendingPathComponent(txt), encoding: .utf8)
+        check(noted == replacedName && written == notesText + "\n", "poznámky v souboru vedle nahrávky (\(txt))")
+        let tags = tagNames(noted)
+        check(tags.count == 2 && tags.contains("Hvězdička") && tagNames(txt) == tags, "značky jako štítky Finderu (\(tags.joined(separator: ", ")))")
+        let moved = try await client.updateMeta(id: titled.id, meta: RecordingMeta(title: "Jinam", notes: notesText, marks: ["star", "red"]),
+                                                host: "127.0.0.1")
+        check(files().contains(notesName(moved)) && !files().contains(txt) && tagNames(moved) == tags,
+              "poznámky a štítky jdou s přejmenovanou nahrávkou (\(notesName(moved)))")
+        var appended = try meta(for: a, id: titled.id, created: created)
+        appended.title = "Jinam"
+        let afterAppend = try await client.upload(file: a, meta: appended, host: "127.0.0.1") { _ in }
+        check(afterAppend.file == moved && !afterAppend.isNew && tagNames(moved) == tags && files().contains(notesName(moved)),
+              "po donahrání zůstanou poznámky i štítky")
+        let bare = try await client.updateMeta(id: titled.id, meta: titleOnly("Zpátky"), host: "127.0.0.1")
+        check(!files().contains { $0.hasSuffix(".txt") } && tagNames(bare).isEmpty, "bez poznámek a značek žádný .txt ani štítky")
     } catch {
         check(false, "názvy a přejmenování: \(error)")
     }
@@ -175,7 +211,7 @@ func run() async {
     bytes.withUnsafeMutableBytes { _ = SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
     try! bytes.write(to: big)
     do {
-        let name = try await client.upload(file: big, meta: try meta(for: big, created: Date()), host: "127.0.0.1") { _ in }
+        let name = try await client.upload(file: big, meta: try meta(for: big, created: Date()), host: "127.0.0.1") { _ in }.file
         check((try? Data(contentsOf: folder.appendingPathComponent(name))) == bytes, "20 MB dorazí beze změny")
     } catch {
         check(false, "velký soubor: \(error)")
@@ -238,6 +274,23 @@ func run() async {
           && files().contains(renamed.remoteName!) && !renamed.needsSync,
           "přejmenování se promítne na Mac (\(renamed.remoteName ?? "nic"))")
 
+    // Poznámky a značka z aplikace → .txt a štítek na Macu.
+    await MainActor.run {
+        library.setNotes(first.id, "Poznámka z telefonu")
+        library.toggleMark(first.id, .idea)
+    }
+    check(await MainActor.run { library.pending.count } == 1, "poznámky a značka čekají na Mac")
+    await sync.run()
+    let annotated = await MainActor.run { library.recording(first.id)! }
+    let annotatedNotes = try? String(contentsOf: folder.appendingPathComponent(notesName(annotated.remoteName ?? "-")), encoding: .utf8)
+    check(!annotated.needsSync && annotatedNotes == "Poznámka z telefonu\n" && tagNames(annotated.remoteName ?? "-") == ["Nápad"],
+          "poznámky a značka dorazí na Mac")
+    await MainActor.run { library.rename(first.id, to: "Schůzka s Petrem a Janou") }
+    await sync.run()
+    let renamedWithNotes = await MainActor.run { library.recording(first.id)! }
+    check(files().contains(notesName(renamedWithNotes.remoteName ?? "-")) && !files().contains(notesName(annotated.remoteName ?? "-")),
+          "přejmenování v aplikaci vezme poznámky s sebou")
+
     // Donahrání: nový zvuk se stejným id → Mac nahradí obsah téhož souboru.
     let countBefore = files().count
     let extended = work.appendingPathComponent("extended.m4a")
@@ -251,7 +304,8 @@ func run() async {
     await sync.run()
     let afterAppend = await MainActor.run { library.recording(first.id)! }
     let onMac = try? Data(contentsOf: folder.appendingPathComponent(afterAppend.remoteName ?? "-"))
-    check(!afterAppend.needsSync && files().count == countBefore && afterAppend.remoteName == renamed.remoteName
+    check(!afterAppend.needsSync && files().count == countBefore && afterAppend.remoteName == renamedWithNotes.remoteName
+          && tagNames(afterAppend.remoteName ?? "-") == ["Nápad"]
           && onMac == (try? Data(contentsOf: firstAudio)),
           "donahraná verze nahradí soubor na Macu, žádná kopie")
 
@@ -265,9 +319,20 @@ func run() async {
     try! fm.createDirectory(at: legacyDir, withIntermediateDirectories: true)
     try! Data(legacy.utf8).write(to: legacyDir.appendingPathComponent("\(legacyID.uuidString).json"))
     try! Data("x".utf8).write(to: legacyDir.appendingPathComponent("\(legacyID.uuidString).m4a"))
+    // Druhá verze aplikace: hvězdička a název na Macu.
+    let starredID = UUID()
+    let starred = """
+    {"id":"\(starredID.uuidString)","created":"2026-12-10T21:00:00Z","duration":3,"size":10,"sha256":"def","title":"Starý",
+     "starred":true,"uploadedSHA":"def","remoteTitle":"Starý","remoteName":"2026-12-10 22.00 Starý.m4a"}
+    """
+    try! Data(starred.utf8).write(to: legacyDir.appendingPathComponent("\(starredID.uuidString).json"))
+    try! Data("y".utf8).write(to: legacyDir.appendingPathComponent("\(starredID.uuidString).m4a"))
     let legacyLoaded = await MainActor.run { Library(directory: legacyDir).recordings }
-    check(legacyLoaded.count == 1 && legacyLoaded[0].isOnMac && !legacyLoaded[0].needsSync && !legacyLoaded[0].starred,
+    let first1 = legacyLoaded.first { $0.id == legacyID }, second1 = legacyLoaded.first { $0.id == starredID }
+    check(legacyLoaded.count == 2 && first1?.isOnMac == true && first1?.needsSync == false && first1?.marks.isEmpty == true,
           "nahrávky z první verze se načtou a neposílají znovu")
+    check(second1?.marks == [.star] && second1?.remoteMeta?.title == "Starý" && second1?.needsUpload == false && second1?.needsMetaSync == true,
+          "hvězdička z dřívější verze je značka a pošle se na Mac jen jako změna")
 
     // Synchronizace bez Macu: nic se neztratí, nahrávka čeká.
     let (offlineLibrary, offlineSync) = await MainActor.run { () -> (Library, Sync) in

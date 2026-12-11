@@ -5,12 +5,26 @@ import UIKit
 
 enum ListFilter: Hashable {
     case all
-    case starred
+    case mark(Mark)
+
+    var title: String {
+        switch self {
+        case .all: return "Nápady"
+        case .mark(let mark): return mark.name
+        }
+    }
 }
 
 extension Recording {
     /// Název, nebo čas nahrání, když žádný nemá.
     var displayTitle: String { title ?? Format.time(created) }
+
+    /// První neprázdný řádek poznámek.
+    var notesPreview: String? {
+        notes.split(whereSeparator: \.isNewline).lazy
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+    }
 }
 
 struct ContentView: View {
@@ -26,8 +40,8 @@ struct ContentView: View {
         @Bindable var recorder = model.recorder
         NavigationStack {
             RecordingList(query: query, filter: filter, open: { opened = $0 }, rename: startRename, delete: requestDelete)
-                .navigationTitle(filter == .starred ? "Označené" : "Nápady")
-                .searchable(text: $query, prompt: "Hledat v názvech")
+                .navigationTitle(filter.title)
+                .searchable(text: $query, prompt: "Hledat v názvech a poznámkách")
                 .toolbar { ToolbarItem(placement: .topBarTrailing) { menu } }
                 .toolbarBackground(Theme.background, for: .navigationBar)
                 .safeAreaInset(edge: .bottom, spacing: 0) { RecorderPanel() }
@@ -35,7 +49,6 @@ struct ContentView: View {
         }
         .sheet(item: $opened) { recording in
             RecordingDetail(id: recording.id)
-                .presentationDetents([.medium, .large])
                 .presentationBackground(Theme.surface)
                 .presentationDragIndicator(.visible)
         }
@@ -68,13 +81,15 @@ struct ContentView: View {
         Menu {
             Picker("Zobrazit", selection: $filter) {
                 Label("Všechny", systemImage: "list.bullet").tag(ListFilter.all)
-                Label("Označené", systemImage: "star").tag(ListFilter.starred)
+                ForEach(Mark.allCases) { mark in
+                    Label { Text(mark.name) } icon: { mark.menuImage }.tag(ListFilter.mark(mark))
+                }
             }
             if model.sync.pendingCount > 0 {
                 Button("Poslat na Mac", systemImage: "arrow.up") { model.sync.resume() }
             }
         } label: {
-            Image(systemName: filter == .starred ? "star.circle.fill" : "ellipsis.circle")
+            Image(systemName: filter == .all ? "ellipsis.circle" : "line.3.horizontal.decrease.circle.fill")
         }
         .accessibilityLabel("Možnosti")
     }
@@ -111,9 +126,10 @@ struct RecordingList: View {
     private var shown: [Recording] {
         let needle = query.trimmingCharacters(in: .whitespaces)
         return model.library.recordings.filter { recording in
-            if filter == .starred, !recording.starred { return false }
+            if case .mark(let mark) = filter, !recording.marks.contains(mark) { return false }
             guard !needle.isEmpty else { return true }
-            let haystack = [recording.title ?? "", Format.day(recording.created), Format.time(recording.created)].joined(separator: " ")
+            let haystack = [recording.title ?? "", Format.day(recording.created), Format.time(recording.created), recording.notes]
+                .joined(separator: " ")
             return haystack.localizedStandardContains(needle)
         }
     }
@@ -161,8 +177,9 @@ struct RecordingList: View {
             .listRowSeparatorTint(Theme.hairline)
             .listRowInsets(EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20))
             .swipeActions(edge: .leading) {
-                Button { model.toggleStar(recording) } label: {
-                    Label(recording.starred ? "Zrušit označení" : "Označit", systemImage: recording.starred ? "star.slash" : "star")
+                let starred = recording.marks.contains(.star)
+                Button { model.toggleMark(recording, .star) } label: {
+                    Label(starred ? "Bez hvězdičky" : "Hvězdička", systemImage: starred ? "star.slash" : "star")
                 }
                 .tint(Theme.waiting)
             }
@@ -177,8 +194,14 @@ struct RecordingList: View {
                 Button("Přejmenovat", systemImage: "pencil") { rename(recording) }
                 Button("Donahrát", systemImage: "mic") { model.append(to: recording) }
                     .disabled(model.recorder.isActive)
-                Button(recording.starred ? "Zrušit označení" : "Označit", systemImage: recording.starred ? "star.slash" : "star") {
-                    model.toggleStar(recording)
+                Menu {
+                    ForEach(Mark.allCases) { mark in
+                        Toggle(isOn: Binding(get: { recording.marks.contains(mark) }, set: { _ in model.toggleMark(recording, mark) })) {
+                            Label { Text(mark.name) } icon: { mark.menuImage }
+                        }
+                    }
+                } label: {
+                    Label("Označit", systemImage: "star")
                 }
                 ShareLink(item: model.library.audioURL(for: recording.id),
                           preview: SharePreview(recording.displayTitle)) {
@@ -193,7 +216,7 @@ struct RecordingList: View {
         if !query.trimmingCharacters(in: .whitespaces).isEmpty {
             ContentUnavailableView.search(text: query)
         } else {
-            Text(filter == .starred ? "Žádné označené nápady" : "Zatím žádné nápady")
+            Text(filter == .all ? "Zatím žádné nápady" : "Žádné nápady s touto značkou")
                 .font(.body)
                 .foregroundStyle(Theme.tertiary)
         }
@@ -234,14 +257,15 @@ struct RecordingRow: View {
                         .font(.subheadline)
                         .monospacedDigit()
                         .foregroundStyle(Theme.secondary)
+                    if let preview = recording.notesPreview {
+                        Text(preview)
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.tertiary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 8)
-                if recording.starred {
-                    Image(systemName: "star.fill")
-                        .font(.caption)
-                        .foregroundStyle(Theme.waiting)
-                        .accessibilityLabel("Označená")
-                }
+                MarkRow(marks: recording.marks)
                 SyncMark(recording: recording)
             }
             if isCurrent {
@@ -292,8 +316,12 @@ struct RecordingDetail: View {
     @Environment(\.dismiss) private var dismiss
     let id: UUID
     @State private var title = ""
+    @State private var notes = ""
+    @State private var notesSave: Task<Void, Never>?
     @State private var confirmDelete = false
+    @State private var detent = PresentationDetent.medium
     @FocusState private var editing: Bool
+    @FocusState private var writing: Bool
 
     var body: some View {
         if let recording = model.library.recording(id) {
@@ -304,43 +332,74 @@ struct RecordingDetail: View {
     }
 
     private func content(_ recording: Recording) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            TextField(Format.time(recording.created), text: $title)
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(Theme.text)
-                .focused($editing)
-                .submitLabel(.done)
-                .onSubmit { commit(recording) }
-            Text("\(Format.full(recording.created)) · \(Format.duration(recording.duration))")
-                .font(.subheadline)
-                .monospacedDigit()
-                .foregroundStyle(Theme.secondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                TextField(Format.time(recording.created), text: $title)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(Theme.text)
+                    .focused($editing)
+                    .submitLabel(.done)
+                    .onSubmit { commit(recording) }
+                HStack(spacing: 8) {
+                    Text("\(Format.full(recording.created)) · \(Format.duration(recording.duration))")
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.secondary)
+                    MarkRow(marks: recording.marks, size: 13, tint: Theme.secondary)
+                }
                 .padding(.top, 4)
 
-            PlayerControls(recording: recording)
-                .padding(.vertical, 28)
+                PlayerControls(recording: recording)
+                    .padding(.vertical, 28)
 
-            DetailActions(recording: recording, onAppend: {
-                dismiss()
-                model.append(to: recording)
-            }, onDelete: {
-                if recording.isOnMac {
-                    model.delete(recording)
-                } else {
-                    confirmDelete = true
-                }
-            })
+                DetailActions(recording: recording, onAppend: {
+                    dismiss()
+                    model.append(to: recording)
+                }, onDelete: {
+                    if recording.isOnMac {
+                        model.delete(recording)
+                    } else {
+                        confirmDelete = true
+                    }
+                })
 
-            Spacer(minLength: 16)
-            Text(macLine(recording))
-                .font(.footnote)
-                .foregroundStyle(Theme.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
+                notesField(recording)
+
+                Text(macLine(recording))
+                    .font(.footnote)
+                    .foregroundStyle(Theme.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 20)
+            }
+            .padding(24)
         }
-        .padding(24)
-        .onAppear { title = recording.title ?? "" }
-        .onDisappear { commit(recording) }
+        .scrollDismissesKeyboard(.interactively)
+        .presentationDetents([.medium, .large], selection: $detent)
+        .onAppear {
+            title = recording.title ?? ""
+            notes = recording.notes
+        }
+        .onDisappear {
+            commit(recording)
+            saveNotes(send: true)
+        }
         .onChange(of: editing) { _, now in if !now { commit(recording) } }
+        .onChange(of: writing) { _, now in
+            if now {
+                withAnimation { detent = .large }
+            } else {
+                saveNotes(send: true)
+            }
+        }
+        .onChange(of: notes) { _, _ in
+            // Při psaní se ukládá průběžně, na Mac se pošle, až psaní skončí.
+            notesSave?.cancel()
+            notesSave = Task {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                saveNotes(send: false)
+            }
+        }
         .alert("Nahrávka ještě není na Macu", isPresented: $confirmDelete) {
             Button("Smazat", role: .destructive) { model.delete(recording) }
             Button("Nechat", role: .cancel) {}
@@ -349,9 +408,46 @@ struct RecordingDetail: View {
         }
     }
 
+    /// Volné místo na text jako v Poznámkách: klepnutí kamkoli pod tlačítka začne psát.
+    private func notesField(_ recording: Recording) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Rectangle().fill(Theme.hairline).frame(height: 1)
+                if writing {
+                    Button("Hotovo") { writing = false }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.text)
+                        .padding(.leading, 12)
+                }
+            }
+            .frame(height: 30)
+            .padding(.top, 18)
+            TextField("", text: $notes, prompt: Text("Poznámky").foregroundStyle(Theme.tertiary), axis: .vertical)
+                .font(.body)
+                .foregroundStyle(Theme.text)
+                .focused($writing)
+                .padding(.top, 8)
+            Color.clear
+                .frame(maxWidth: .infinity, minHeight: 140)
+                .contentShape(Rectangle())
+                .onTapGesture { writing = true }
+        }
+    }
+
     private func commit(_ recording: Recording) {
         guard title.cleanedTitle != recording.title else { return }
         model.rename(recording, to: title)
+    }
+
+    private func saveNotes(send: Bool) {
+        notesSave?.cancel()
+        notesSave = nil
+        guard let current = model.library.recording(id) else { return }
+        if current.notes != notes {
+            model.setNotes(id, notes, send: send)
+        } else if send, current.needsMetaSync {
+            model.sync.kick()
+        }
     }
 
     private func macLine(_ recording: Recording) -> String {
@@ -362,7 +458,7 @@ struct RecordingDetail: View {
             return recording.uploadedSHA == nil ? "Ještě není na Macu." : "Donahraná verze ještě není na Macu."
         }
         if let name = recording.remoteName {
-            return recording.needsRename ? "Na Macu jako \(name), nový název se pošle." : "Na Macu v Dokumentech → Recorder jako \(name)"
+            return recording.needsMetaSync ? "Na Macu jako \(name), změny se pošlou." : "Na Macu v Dokumentech → Recorder jako \(name)"
         }
         return ""
     }
@@ -439,6 +535,7 @@ struct DetailActions: View {
     let recording: Recording
     let onAppend: () -> Void
     let onDelete: () -> Void
+    @State private var picking = false
 
     var body: some View {
         HStack(alignment: .top) {
@@ -450,8 +547,22 @@ struct DetailActions: View {
             }
             .buttonStyle(.plain)
             Spacer()
-            action(recording.starred ? "Označeno" : "Označit", recording.starred ? "star.fill" : "star") {
-                model.toggleStar(recording)
+            Button { picking = true } label: {
+                labelView(recording.marks.isEmpty ? "Označit" : "Označeno") {
+                    if let first = recording.marks.first {
+                        MarkIcon(mark: first, size: 17)
+                    } else {
+                        Image(systemName: "star").font(.system(size: 18, weight: .medium)).foregroundStyle(Theme.text)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $picking, arrowEdge: .bottom) {
+                MarkPicker(selected: model.library.recording(recording.id)?.marks ?? []) { mark in
+                    model.toggleMark(recording, mark)
+                }
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(Theme.raised)
             }
             Spacer()
             action("Smazat", "trash", action: onDelete)
@@ -464,10 +575,16 @@ struct DetailActions: View {
     }
 
     private func label(_ title: String, _ symbol: String) -> some View {
-        VStack(spacing: 6) {
+        labelView(title) {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(Theme.text)
+        }
+    }
+
+    private func labelView<Icon: View>(_ title: String, @ViewBuilder icon: () -> Icon) -> some View {
+        VStack(spacing: 6) {
+            icon()
                 .frame(width: 52, height: 52)
                 .background(Circle().fill(Theme.raised))
             Text(title)

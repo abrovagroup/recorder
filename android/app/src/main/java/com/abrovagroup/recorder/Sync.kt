@@ -105,8 +105,9 @@ class SyncEngine(private val context: Context, private val library: Library) {
                     upload(current, client, target)
                 } else {
                     try {
-                        val name = client.rename(current, target)
-                        library.markRenamed(current.id, current.title, name)
+                        val meta = current.meta
+                        val name = client.updateMeta(current.id, meta, target)
+                        library.markMetaSynced(current.id, meta, name)
                     } catch (e: MacException) {
                         if (e.kind != MacException.Kind.REJECTED || e.status != 404) throw e
                         // Mac ji nezná: pošle se celá.
@@ -146,10 +147,10 @@ class SyncEngine(private val context: Context, private val library: Library) {
     private fun upload(recording: Recording, client: MacClient, host: String) {
         _state.update { it.copy(progress = it.progress + (recording.id to 0.0)) }
         try {
-            val name = client.upload(library.audio(recording.id), recording, host) { value ->
+            val result = client.upload(library.audio(recording.id), recording, host) { value ->
                 _state.update { it.copy(progress = it.progress + (recording.id to value)) }
             }
-            library.markUploaded(recording.id, recording.sha256, recording.title, name)
+            library.markUploaded(recording.id, recording.sha256, recording.title, result.file, result.isNew)
         } finally {
             _state.update { it.copy(progress = it.progress - recording.id) }
         }

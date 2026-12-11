@@ -118,6 +118,10 @@ struct Entry: Codable {
     var duration: Double
     var received: Date
     var title: String?
+    /// Poznámky z telefonu; na Macu v souboru „<jméno nahrávky>.txt“ vedle ní.
+    var notes: String?
+    /// Značky z telefonu (star, dollar, idea, computer, robot, red…); na Macu jako štítky Finderu.
+    var marks: [String]?
 }
 
 /// Nahrávky ve složce a rejstřík (id z telefonu → soubor), aby opakované nahrání nevytvořilo kopii.
@@ -183,6 +187,59 @@ final class Store {
         return name
     }
 
+    /// Soubor s poznámkami: stejné jméno jako nahrávka, přípona .txt.
+    private func notesURL(for file: String) -> URL {
+        folder.appendingPathComponent((file as NSString).deletingPathExtension + ".txt")
+    }
+
+    /// Štítky Finderu pro značky z telefonu. Barvy se jmenují jako vestavěné štítky Finderu (podle jazyka Macu),
+    /// takže je najde i boční panel Finderu.
+    static func finderTags(_ marks: [String]) -> [String] {
+        let czech = Locale.preferredLanguages.first?.hasPrefix("cs") == true
+        let table: [(id: String, cs: String, en: String, color: Int)] = [
+            ("star", "Hvězdička", "Hvězdička", 0), ("dollar", "Peníze", "Peníze", 0), ("idea", "Nápad", "Nápad", 0),
+            ("computer", "Počítač", "Počítač", 0), ("robot", "Robot", "Robot", 0),
+            ("red", "Červená", "Red", 6), ("yellow", "Žlutá", "Yellow", 5), ("green", "Zelená", "Green", 2),
+            ("blue", "Modrá", "Blue", 4), ("purple", "Fialová", "Purple", 3),
+        ]
+        return table.filter { marks.contains($0.id) }.map { "\(czech ? $0.cs : $0.en)\n\($0.color)" }
+    }
+
+    static func setTags(_ tags: [String], on url: URL) {
+        let key = "com.apple.metadata:_kMDItemUserTags"
+        guard !tags.isEmpty,
+              let data = try? PropertyListSerialization.data(fromPropertyList: tags, format: .binary, options: 0)
+        else {
+            removexattr(url.path, key, 0)
+            return
+        }
+        _ = data.withUnsafeBytes { setxattr(url.path, key, $0.baseAddress, data.count, 0, 0) }
+    }
+
+    /// Po každé změně: poznámky do .txt vedle nahrávky (bez poznámek žádný soubor), značky jako štítky.
+    /// `previousFile` = dřívější jméno nahrávky, jeho .txt se uklidí.
+    private func applyExtras(_ entry: Entry, previousFile: String?) {
+        let fm = FileManager.default
+        let audio = folder.appendingPathComponent(entry.file)
+        guard fm.fileExists(atPath: audio.path) else { return }   // smazaná nebo přesunutá na Macu
+        if let previousFile, previousFile != entry.file { try? fm.removeItem(at: notesURL(for: previousFile)) }
+        let tags = Store.finderTags(entry.marks ?? [])
+        let notes = notesURL(for: entry.file)
+        let text = entry.notes ?? ""
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? fm.removeItem(at: notes)
+        } else {
+            do {
+                try (text.hasSuffix("\n") ? text : text + "\n").write(to: notes, atomically: true, encoding: .utf8)
+                try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: notes.path)
+                Store.setTags(tags, on: notes)
+            } catch {
+                log("Poznámky k \(entry.file) nejde uložit: \(error.localizedDescription)")
+            }
+        }
+        Store.setTags(tags, on: audio)
+    }
+
     private func stamp(_ url: URL, created: Date) {
         try? FileManager.default.setAttributes([.creationDate: created, .modificationDate: created, .posixPermissions: 0o644],
                                                ofItemAtPath: url.path)
@@ -195,7 +252,8 @@ final class Store {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         var replaced = false
         let name: String
-        if let old = entries[id], fm.fileExists(atPath: folder.appendingPathComponent(old.file).path) {
+        let previous = entries[id]
+        if let old = previous, fm.fileExists(atPath: folder.appendingPathComponent(old.file).path) {
             name = freeName(created: created, title: title, keeping: old.file)
             let oldURL = folder.appendingPathComponent(old.file)
             _ = try fm.replaceItemAt(oldURL, withItemAt: temp)
@@ -207,17 +265,20 @@ final class Store {
             try fm.moveItem(at: temp, to: folder.appendingPathComponent(name))
         }
         stamp(folder.appendingPathComponent(name), created: created)
+        // Poznámky a značky zůstanou z dřívější verze, telefon je případně pošle zvlášť.
         let entry = Entry(file: name, sha256: sha256, size: size, created: created, duration: duration,
-                          received: Date(), title: Store.cleanTitle(title))
+                          received: Date(), title: Store.cleanTitle(title), notes: previous?.notes, marks: previous?.marks)
         entries[id] = entry
         save()
+        applyExtras(entry, previousFile: previous?.file)
         return (entry, replaced)
     }
 
-    /// Přejmenuje soubor podle nového názvu. Nil, pokud Mac nahrávku nezná.
-    /// Když ji někdo na Macu smazal nebo přesunul, jen si zapamatuje název.
-    func rename(id: String, title: String?) throws -> Entry? {
+    /// Nový název (přejmenuje soubor), případně poznámky a značky (nil = beze změny). Nil, pokud Mac nahrávku nezná.
+    /// Když ji někdo na Macu smazal nebo přesunul, jen si všechno zapamatuje.
+    func update(id: String, title: String?, notes: String? = nil, marks: [String]? = nil) throws -> Entry? {
         guard var entry = entries[id] else { return nil }
+        let previousFile = entry.file
         let fm = FileManager.default
         let current = folder.appendingPathComponent(entry.file)
         if fm.fileExists(atPath: current.path) {
@@ -228,8 +289,11 @@ final class Store {
             }
         }
         entry.title = Store.cleanTitle(title)
+        if let notes { entry.notes = notes.isEmpty ? nil : notes }
+        if let marks { entry.marks = marks.isEmpty ? nil : Array(marks.prefix(20)) }
         entries[id] = entry
         save()
+        applyExtras(entry, previousFile: previousFile)
         return entry
     }
 
@@ -404,7 +468,7 @@ final class Client {
             beginUpload(head, id: String(path.dropFirst(prefix.count)), rest: rest)
         case "PATCH" where path.hasPrefix(prefix), "POST" where path.hasPrefix(prefix):   // POST: Android neumí PATCH
             let id = String(path.dropFirst(prefix.count))
-            readSmallBody(head, rest: rest) { [weak self] body in self?.rename(id: id, body: body) }
+            readSmallBody(head, rest: rest) { [weak self] body in self?.updateMeta(id: id, body: body) }
         default:
             fail(404, "Neznámá adresa.")
         }
@@ -498,7 +562,7 @@ final class Client {
             // Stejná nahrávka podruhé (telefon nedostal odpověď): jen případně srovnat název.
             try? fm.removeItem(at: upload.temp)
             var file = existing.file
-            if Store.cleanTitle(upload.title) != existing.title, let renamed = try? store.rename(id: upload.id, title: upload.title) {
+            if Store.cleanTitle(upload.title) != existing.title, let renamed = try? store.update(id: upload.id, title: upload.title) {
                 file = renamed.file
             }
             return respond(200, ["ok": true, "file": file, "duplicate": true])
@@ -515,18 +579,18 @@ final class Client {
         }
     }
 
-    // MARK: Přejmenování
+    // MARK: Název, poznámky a značky
 
-    /// Krátké tělo požadavku (JSON), nejvýš 16 kB.
+    /// Krátké tělo požadavku (JSON), nejvýš 1 MB.
     private func readSmallBody(_ head: RequestHead, rest: Data, then handler: @escaping (Data) -> Void) {
         guard let lengthText = head.headers["content-length"], let length = Int(lengthText), length >= 0 else {
             return fail(411, "Chybí délka.")
         }
-        guard length <= 16 * 1024 else { return fail(413, "Příliš dlouhé.") }
+        guard length <= 1024 * 1024 else { return fail(413, "Poznámky jsou příliš dlouhé.") }
         var body = rest
         func next() {
             if body.count >= length { return handler(body.prefix(length)) }
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
                 guard let self, !self.closed else { return }
                 if let data { body.append(data) }
                 if body.count >= length {
@@ -541,17 +605,19 @@ final class Client {
         next()
     }
 
-    private func rename(id rawID: String, body: Data) {
+    private func updateMeta(id rawID: String, body: Data) {
         guard let uuid = UUID(uuidString: rawID) else { return fail(400, "Špatné označení nahrávky.") }
         guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
             return fail(400, "Čekám JSON s názvem.")
         }
         let title = json["title"] as? String
+        let notes = json["notes"] as? String
+        let marks = (json["marks"] as? [Any])?.compactMap { $0 as? String }
         do {
-            guard let entry = try store.rename(id: uuid.uuidString, title: title) else {
+            guard let entry = try store.update(id: uuid.uuidString, title: title, notes: notes, marks: marks) else {
                 return fail(404, "Mac tuhle nahrávku nemá.")
             }
-            log("\(peer): přejmenováno na \(entry.file)")
+            log("\(peer): upraveno \(entry.file)")
             respond(200, ["ok": true, "file": entry.file])
         } catch {
             log("Přejmenování selhalo: \(error.localizedDescription)")

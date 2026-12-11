@@ -10,6 +10,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -150,8 +151,8 @@ class MacClient(val config: MacConfig) {
         return host
     }
 
-    /** Nahraje soubor. Vrací jméno, pod kterým ho Mac uložil. Blokuje. */
-    fun upload(file: File, recording: Recording, host: String, progress: (Double) -> Unit): String {
+    /** Nahraje soubor. Vrací jméno, pod kterým ho Mac uložil, a jestli je pro Mac nový. Blokuje. */
+    fun upload(file: File, recording: Recording, host: String, progress: (Double) -> Unit): UploadResult {
         val connection = open(host, "/v1/recordings/${recording.id}", "PUT", 60_000)
         try {
             val length = file.length()
@@ -176,17 +177,25 @@ class MacClient(val config: MacConfig) {
                     }
                 }
             }
-            return read(connection).optString("file").ifEmpty { throw MacException(MacException.Kind.BAD_RESPONSE, "Mac odpověděl nesrozumitelně.") }
+            val name = read(connection).optString("file").ifEmpty { throw MacException(MacException.Kind.BAD_RESPONSE, "Mac odpověděl nesrozumitelně.") }
+            return UploadResult(name, isNew = connection.responseCode == 201)
         } finally {
             connection.disconnect()
         }
     }
 
-    /** Přejmenuje nahrávku na Macu (POST, HttpURLConnection neumí PATCH). Vrací nové jméno souboru. */
-    fun rename(recording: Recording, host: String): String {
-        val connection = open(host, "/v1/recordings/${recording.id}", "POST", 20_000)
+    /**
+     * Pošle na Mac název, poznámky a značky (POST, HttpURLConnection neumí PATCH).
+     * Mac podle názvu přejmenuje soubor. Vrací jméno souboru; 404 = Mac nahrávku nezná.
+     */
+    fun updateMeta(id: String, meta: Meta, host: String): String {
+        val connection = open(host, "/v1/recordings/$id", "POST", 20_000)
         try {
-            val body = JSONObject().put("title", recording.title ?: "").toString().toByteArray(Charsets.UTF_8)
+            val body = JSONObject()
+                .put("title", meta.title ?: "")
+                .put("notes", meta.notes)
+                .put("marks", JSONArray(meta.marks))
+                .toString().toByteArray(Charsets.UTF_8)
             connection.doOutput = true
             connection.setFixedLengthStreamingMode(body.size)
             connection.setRequestProperty("Content-Type", "application/json")
@@ -215,3 +224,6 @@ class MacClient(val config: MacConfig) {
         }
     }
 }
+
+/** Výsledek nahrání: jméno souboru na Macu a jestli ji Mac dosud neměl (201). */
+data class UploadResult(val file: String, val isNew: Boolean)

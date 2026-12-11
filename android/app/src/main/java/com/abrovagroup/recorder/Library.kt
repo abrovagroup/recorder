@@ -2,10 +2,43 @@ package com.abrovagroup.recorder
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.time.Instant
+
+/** Značka nahrávky. Pořadí tady je pořadí v aplikaci (stejné jako v iPhonu). */
+enum class Mark(val id: String, val label: String) {
+    STAR("star", "Hvězdička"),
+    DOLLAR("dollar", "Peníze"),
+    IDEA("idea", "Nápad"),
+    COMPUTER("computer", "Počítač"),
+    ROBOT("robot", "Robot"),
+    RED("red", "Červená"),
+    YELLOW("yellow", "Žlutá"),
+    GREEN("green", "Zelená"),
+    BLUE("blue", "Modrá"),
+    PURPLE("purple", "Fialová");
+
+    companion object {
+        /** Značky v pořadí aplikace, bez opakování a neznámých (z novější verze). */
+        fun ordered(ids: Collection<String>): List<Mark> = entries.filter { it.id in ids }
+    }
+}
+
+/** Co o nahrávce ví Mac kromě zvuku: název, poznámky a značky. */
+data class Meta(val title: String?, val notes: String, val marks: List<String>) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        title?.let { put("title", it) }
+        put("notes", notes)
+        put("marks", JSONArray(marks))
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject) = Meta(o.str("title"), o.optString("notes", ""), o.optJSONArray("marks").strings())
+    }
+}
 
 /** Jedna uložená nahrávka. Zvuk je `<id>.m4a`, popis `<id>.json` vedle něj (stejně jako v iPhonu). */
 data class Recording(
@@ -15,19 +48,24 @@ data class Recording(
     val size: Long,
     val sha256: String,
     val title: String? = null,
-    val starred: Boolean = false,
+    val marks: List<Mark> = emptyList(),
+    val notes: String = "",
     /** Kontrolní součet verze, kterou má Mac. Jiný než [sha256] = tahle verze na Mac ještě nedorazila. */
     val uploadedSha: String? = null,
-    /** Název, pod kterým ji má Mac. */
-    val remoteTitle: String? = null,
+    /** Název, poznámky a značky, jak je má Mac. Null = neví se (po donahrání), pošlou se znovu. */
+    val remoteMeta: Meta? = null,
     /** Jméno souboru na Macu. */
     val remoteName: String? = null,
 ) {
+    val meta get() = Meta(title, notes, marks.map { it.id })
     val needsUpload get() = uploadedSha != sha256
-    val needsRename get() = !needsUpload && (remoteTitle ?: "") != (title ?: "")
-    val needsSync get() = needsUpload || needsRename
+    /** Zvuk na Macu je, ale název, poznámky nebo značky jsou jiné. */
+    val needsMetaSync get() = !needsUpload && remoteMeta != meta
+    val needsSync get() = needsUpload || needsMetaSync
     val isOnMac get() = !needsUpload
     val displayTitle get() = title ?: Fmt.time(created)
+    /** První neprázdný řádek poznámek. */
+    val notesPreview get() = notes.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -35,28 +73,39 @@ data class Recording(
         put("duration", duration)
         put("size", size)
         put("sha256", sha256)
-        put("starred", starred)
+        put("marks", JSONArray(marks.map { it.id }))
+        put("notes", notes)
         title?.let { put("title", it) }
         uploadedSha?.let { put("uploadedSHA", it) }
-        remoteTitle?.let { put("remoteTitle", it) }
+        remoteMeta?.let { put("remoteMeta", it.toJson()) }
         remoteName?.let { put("remoteName", it) }
     }
 
     companion object {
-        fun fromJson(o: JSONObject) = Recording(
-            id = o.getString("id"),
-            created = Instant.parse(o.getString("created")).toEpochMilli(),
-            duration = o.getDouble("duration"),
-            size = o.getLong("size"),
-            sha256 = o.getString("sha256"),
-            title = o.str("title"),
-            starred = o.optBoolean("starred", false),
-            uploadedSha = o.str("uploadedSHA"),
-            remoteTitle = o.str("remoteTitle"),
-            remoteName = o.str("remoteName"),
-        )
+        fun fromJson(o: JSONObject): Recording {
+            val uploadedSha = o.str("uploadedSHA")
+            return Recording(
+                id = o.getString("id"),
+                created = Instant.parse(o.getString("created")).toEpochMilli(),
+                duration = o.getDouble("duration"),
+                size = o.getLong("size"),
+                sha256 = o.getString("sha256"),
+                title = o.str("title"),
+                // Dřívější verze znaly jen hvězdičku.
+                marks = o.optJSONArray("marks")?.let { Mark.ordered(it.strings()) }
+                    ?: if (o.optBoolean("starred", false)) listOf(Mark.STAR) else emptyList(),
+                notes = o.optString("notes", ""),
+                uploadedSha = uploadedSha,
+                // Dřívější verze posílaly na Mac jen název.
+                remoteMeta = o.optJSONObject("remoteMeta")?.let { Meta.fromJson(it) }
+                    ?: uploadedSha?.let { Meta(o.str("remoteTitle"), "", emptyList()) },
+                remoteName = o.str("remoteName"),
+            )
+        }
     }
 }
+
+fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it, null) }
 
 fun JSONObject.str(key: String): String? = if (has(key) && !isNull(key)) getString(key) else null
 
@@ -107,13 +156,22 @@ class Library(private val dir: File) {
     }
 
     fun rename(id: String, title: String) = update(id) { it.copy(title = title.cleanTitle()) }
-    fun toggleStar(id: String) = update(id) { it.copy(starred = !it.starred) }
+    fun toggleMark(id: String, mark: Mark) = update(id) {
+        val set = it.marks.toSet()
+        it.copy(marks = Mark.entries.filter { m -> if (m == mark) m !in set else m in set })
+    }
 
-    fun markUploaded(id: String, sha: String, title: String?, remoteName: String?) =
-        update(id) { it.copy(uploadedSha = sha, remoteTitle = title, remoteName = remoteName) }
+    fun setNotes(id: String, notes: String) = update(id) { it.copy(notes = notes) }
 
-    fun markRenamed(id: String, title: String?, remoteName: String?) =
-        update(id) { it.copy(remoteTitle = title, remoteName = remoteName) }
+    /**
+     * Mac potvrdil verzi [sha] pod názvem [title]. U nové nahrávky má Mac jen název;
+     * u nahrazené si nechal dřívější poznámky a značky, ty se pošlou znovu.
+     */
+    fun markUploaded(id: String, sha: String, title: String?, remoteName: String?, isNew: Boolean) =
+        update(id) { it.copy(uploadedSha = sha, remoteMeta = if (isNew) Meta(title, "", emptyList()) else null, remoteName = remoteName) }
+
+    fun markMetaSynced(id: String, meta: Meta, remoteName: String?) =
+        update(id) { it.copy(remoteMeta = meta, remoteName = remoteName) }
 
     /** Mac nahrávku nezná: pošle se znovu celá. */
     fun forgetUpload(id: String) = update(id) { it.copy(uploadedSha = null) }

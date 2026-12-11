@@ -59,6 +59,14 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -123,7 +131,8 @@ fun MainScreen(app: RecorderApp) {
 
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
-    var starredOnly by rememberSaveable { mutableStateOf(false) }
+    var filterId by rememberSaveable { mutableStateOf<String?>(null) }
+    val filterMark = Mark.entries.firstOrNull { it.id == filterId }
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
     var renaming by remember { mutableStateOf<Recording?>(null) }
     var deleting by remember { mutableStateOf<Recording?>(null) }
@@ -166,8 +175,8 @@ fun MainScreen(app: RecorderApp) {
     }
 
     val shown = recordings.filter { r ->
-        (!starredOnly || r.starred) &&
-            (query.isBlank() || listOf(r.title ?: "", Fmt.day(r.created), Fmt.time(r.created)).joinToString(" ")
+        (filterMark == null || filterMark in r.marks) &&
+            (query.isBlank() || listOf(r.title ?: "", Fmt.day(r.created), Fmt.time(r.created), r.notes).joinToString(" ")
                 .contains(query.trim(), ignoreCase = true))
     }
     val pending = recordings.filter { it.needsSync }
@@ -176,14 +185,14 @@ fun MainScreen(app: RecorderApp) {
         containerColor = Palette.background,
         topBar = {
             TopBar(
-                title = if (starredOnly) "Označené" else "Nápady",
+                title = filterMark?.label ?: "Nápady",
                 searching = searching,
                 query = query,
                 onQuery = { query = it },
                 onSearch = { searching = true },
                 onCloseSearch = { searching = false; query = "" },
-                starredOnly = starredOnly,
-                onFilter = { starredOnly = it },
+                filter = filterMark,
+                onFilter = { filterId = it?.id },
                 canSend = pending.isNotEmpty() && sync.link != SyncEngine.Link.NOT_CONFIGURED,
                 onSend = { app.sync.kick() },
             )
@@ -208,7 +217,7 @@ fun MainScreen(app: RecorderApp) {
             items = shown,
             empty = when {
                 query.isNotBlank() -> "Nic nenalezeno"
-                starredOnly -> "Žádné označené nápady"
+                filterMark != null -> "Žádné nápady s touto značkou"
                 else -> "Zatím žádné nápady"
             },
             play = play,
@@ -220,7 +229,7 @@ fun MainScreen(app: RecorderApp) {
             onOpen = { r -> opened = r.id },
             onRename = { r -> renaming = r },
             onAppend = append,
-            onStar = { r -> app.library.toggleStar(r.id) },
+            onToggleMark = { r, mark -> app.library.toggleMark(r.id, mark); app.sync.kick() },
             onShare = { r -> share(context, app, r) },
             onDelete = requestDelete,
         )
@@ -254,7 +263,11 @@ fun MainScreen(app: RecorderApp) {
                 onRate = { app.player.cycleRate() },
                 onAppend = { opened = null; append(openedRecording) },
                 onShare = { share(context, app, openedRecording) },
-                onStar = { app.library.toggleStar(openedRecording.id) },
+                onToggleMark = { mark -> app.library.toggleMark(openedRecording.id, mark); app.sync.kick() },
+                onNotes = { text, send ->
+                    if (app.library[openedRecording.id]?.notes != text) app.library.setNotes(openedRecording.id, text)
+                    if (send) app.sync.kick()
+                },
                 onDelete = { requestDelete(openedRecording) },
             )
         }
@@ -367,8 +380,8 @@ private fun TopBar(
     onQuery: (String) -> Unit,
     onSearch: () -> Unit,
     onCloseSearch: () -> Unit,
-    starredOnly: Boolean,
-    onFilter: (Boolean) -> Unit,
+    filter: Mark?,
+    onFilter: (Mark?) -> Unit,
     canSend: Boolean,
     onSend: () -> Unit,
 ) {
@@ -403,14 +416,17 @@ private fun TopBar(
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Palette.raised) {
                     DropdownMenuItem(
                         text = { Text("Všechny") },
-                        trailingIcon = { if (!starredOnly) Icon(Icons.Filled.Check, null) },
-                        onClick = { onFilter(false); menu = false },
+                        trailingIcon = { if (filter == null) Icon(Icons.Filled.Check, null) },
+                        onClick = { onFilter(null); menu = false },
                     )
-                    DropdownMenuItem(
-                        text = { Text("Označené") },
-                        trailingIcon = { if (starredOnly) Icon(Icons.Filled.Check, null) },
-                        onClick = { onFilter(true); menu = false },
-                    )
+                    Mark.entries.forEach { mark ->
+                        DropdownMenuItem(
+                            text = { Text(mark.label) },
+                            leadingIcon = { MarkIcon(mark, 16.dp) },
+                            trailingIcon = { if (filter == mark) Icon(Icons.Filled.Check, null) },
+                            onClick = { onFilter(mark); menu = false },
+                        )
+                    }
                     if (canSend) {
                         HorizontalDivider(color = Palette.hairline)
                         DropdownMenuItem(
@@ -441,7 +457,7 @@ private fun RecordingList(
     onOpen: (Recording) -> Unit,
     onRename: (Recording) -> Unit,
     onAppend: (Recording) -> Unit,
-    onStar: (Recording) -> Unit,
+    onToggleMark: (Recording, Mark) -> Unit,
     onShare: (Recording) -> Unit,
     onDelete: (Recording) -> Unit,
 ) {
@@ -475,7 +491,7 @@ private fun RecordingList(
                     onOpen = { onOpen(r) },
                     onRename = { onRename(r) },
                     onAppend = { onAppend(r) },
-                    onStar = { onStar(r) },
+                    onToggleMark = { mark -> onToggleMark(r, mark) },
                     onShare = { onShare(r) },
                     onDelete = { onDelete(r) },
                 )
@@ -498,7 +514,7 @@ private fun RecordingRow(
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onAppend: () -> Unit,
-    onStar: () -> Unit,
+    onToggleMark: (Mark) -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -536,9 +552,13 @@ private fun RecordingRow(
                         fontSize = 15.sp,
                         style = tabular,
                     )
+                    r.notesPreview?.let {
+                        Text(it, color = Palette.tertiary, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                if (r.starred) {
-                    Icon(Icons.Filled.Star, "Označená", tint = Palette.waiting, modifier = Modifier.size(16.dp))
+                if (r.marks.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    MarkRow(r.marks)
                     Spacer(Modifier.width(8.dp))
                 }
                 SyncMark(r, uploading, failed)
@@ -553,13 +573,10 @@ private fun RecordingRow(
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Palette.raised) {
+            MarkPicker(r.marks, onToggleMark)
+            HorizontalDivider(color = Palette.hairline, modifier = Modifier.padding(vertical = 4.dp))
             DropdownMenuItem(text = { Text("Přejmenovat") }, leadingIcon = { Icon(Icons.Filled.Edit, null) }, onClick = { menu = false; onRename() })
             DropdownMenuItem(text = { Text("Donahrát") }, leadingIcon = { Icon(Icons.Filled.Mic, null) }, enabled = !recorderBusy, onClick = { menu = false; onAppend() })
-            DropdownMenuItem(
-                text = { Text(if (r.starred) "Zrušit označení" else "Označit") },
-                leadingIcon = { Icon(if (r.starred) Icons.Outlined.StarBorder else Icons.Filled.Star, null) },
-                onClick = { menu = false; onStar() },
-            )
             DropdownMenuItem(text = { Text("Sdílet") }, leadingIcon = { Icon(Icons.Filled.Share, null) }, onClick = { menu = false; onShare() })
             DropdownMenuItem(
                 text = { Text("Smazat z telefonu", color = Palette.record) },
@@ -606,20 +623,41 @@ private fun Detail(
     onRate: () -> Unit,
     onAppend: () -> Unit,
     onShare: () -> Unit,
-    onStar: () -> Unit,
+    onToggleMark: (Mark) -> Unit,
+    onNotes: (String, Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
     var title by remember(recording.id) { mutableStateOf(recording.title ?: "") }
+    var notes by remember(recording.id) { mutableStateOf(recording.notes) }
+    var writing by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
     val current = play.currentId == recording.id
     val position = if (current) play.position else 0.0
     val duration = if (current) play.duration else recording.duration
 
-    // Název se uloží, když se detail zavře.
-    androidx.compose.runtime.DisposableEffect(recording.id) {
-        onDispose { onRename(title) }
+    // Název a poznámky se uloží (a pošlou na Mac), když se detail zavře.
+    DisposableEffect(recording.id) {
+        onDispose {
+            onRename(title)
+            onNotes(notes, true)
+        }
+    }
+    // Při psaní se poznámky ukládají průběžně, na Mac se pošlou, až psaní skončí.
+    LaunchedEffect(notes) {
+        delay(1000)
+        onNotes(notes, false)
     }
 
-    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp).navigationBarsPadding()) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .imePadding()
+            .padding(horizontal = 24.dp)
+            .padding(bottom = 24.dp)
+            .navigationBarsPadding()
+    ) {
         BasicTextField(
             value = title,
             onValueChange = { title = it },
@@ -634,13 +672,18 @@ private fun Detail(
                 inner()
             },
         )
-        Text(
-            "${Fmt.full(recording.created)} · ${Fmt.duration(recording.duration)}",
-            color = Palette.secondary,
-            fontSize = 15.sp,
-            style = tabular,
-            modifier = Modifier.padding(top = 4.dp),
-        )
+        Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "${Fmt.full(recording.created)} · ${Fmt.duration(recording.duration)}",
+                color = Palette.secondary,
+                fontSize = 15.sp,
+                style = tabular,
+            )
+            if (recording.marks.isNotEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                MarkRow(recording.marks, 13.dp)
+            }
+        }
 
         Spacer(Modifier.height(24.dp))
         Slider(
@@ -706,13 +749,56 @@ private fun Detail(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             DetailAction("Donahrát", Icons.Filled.Mic, enabled = !recorderBusy, onClick = onAppend)
             DetailAction("Sdílet", Icons.Filled.Share, onClick = onShare)
-            DetailAction(if (recording.starred) "Označeno" else "Označit", if (recording.starred) Icons.Filled.Star else Icons.Outlined.StarBorder, onClick = onStar)
+            Box {
+                DetailAction(if (recording.marks.isEmpty()) "Označit" else "Označeno", onClick = { picking = true }) {
+                    val first = recording.marks.firstOrNull()
+                    if (first != null) MarkIcon(first, 17.dp) else Icon(Icons.Outlined.StarBorder, null, tint = Palette.text, modifier = Modifier.size(22.dp))
+                }
+                DropdownMenu(expanded = picking, onDismissRequest = { picking = false }, containerColor = Palette.raised) {
+                    MarkPicker(recording.marks, onToggleMark)
+                }
+            }
             DetailAction("Smazat", Icons.Filled.Delete, onClick = onDelete)
         }
 
+        // Volné místo na text jako v Poznámkách: klepnutí kamkoli pod tlačítka začne psát.
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp).height(30.dp), verticalAlignment = Alignment.CenterVertically) {
+            HorizontalDivider(color = Palette.hairline, modifier = Modifier.weight(1f))
+            if (writing) {
+                Text(
+                    "Hotovo",
+                    color = Palette.text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 12.dp).clickable { focus.clearFocus() },
+                )
+            }
+        }
+        BasicTextField(
+            value = notes,
+            onValueChange = { notes = it },
+            textStyle = TextStyle(color = Palette.text, fontSize = 17.sp, lineHeight = 24.sp),
+            cursorBrush = SolidColor(Palette.text),
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 160.dp)
+                .padding(top = 8.dp)
+                .onFocusChanged { state ->
+                    if (writing && !state.isFocused) onNotes(notes, true)
+                    writing = state.isFocused
+                },
+            decorationBox = { inner ->
+                Box {
+                    if (notes.isEmpty()) Text("Poznámky", color = Palette.tertiary, fontSize = 17.sp)
+                    inner()
+                }
+            },
+        )
+
         val line = macLine(recording, sync)
         if (line.isNotEmpty()) {
-            Text(line, color = Palette.tertiary, fontSize = 13.sp, modifier = Modifier.padding(top = 24.dp))
+            Text(line, color = Palette.tertiary, fontSize = 13.sp, modifier = Modifier.padding(top = 20.dp))
         }
     }
 }
@@ -721,17 +807,24 @@ private fun macLine(r: Recording, sync: SyncEngine.State): String {
     sync.failures[r.id]?.takeIf { r.needsSync }?.let { return "Mac ji odmítl: $it" }
     if (r.needsUpload) return if (r.uploadedSha == null) "Ještě není na Macu." else "Donahraná verze ještě není na Macu."
     val name = r.remoteName ?: return ""
-    return if (r.needsRename) "Na Macu jako $name, nový název se pošle." else "Na Macu v Dokumentech → Recorder jako $name"
+    return if (r.needsMetaSync) "Na Macu jako $name, změny se pošlou." else "Na Macu v Dokumentech → Recorder jako $name"
 }
 
 @Composable
 private fun DetailAction(label: String, icon: ImageVector, enabled: Boolean = true, onClick: () -> Unit) {
+    DetailAction(label, enabled, onClick) {
+        Icon(icon, null, tint = Palette.text.copy(alpha = if (enabled) 1f else 0.4f), modifier = Modifier.size(22.dp))
+    }
+}
+
+@Composable
+private fun DetailAction(label: String, enabled: Boolean = true, onClick: () -> Unit, icon: @Composable () -> Unit) {
     Column(
         Modifier.widthIn(min = 64.dp).clickable(enabled = enabled, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(Modifier.size(52.dp).background(Palette.raised, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(icon, null, tint = Palette.text.copy(alpha = if (enabled) 1f else 0.4f), modifier = Modifier.size(22.dp))
+            icon()
         }
         Text(label, color = Palette.secondary, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
     }

@@ -2,6 +2,41 @@ import CryptoKit
 import Foundation
 import Observation
 
+/// Značka nahrávky. Pořadí tady je pořadí v aplikaci.
+enum Mark: String, Codable, CaseIterable, Identifiable, Sendable {
+    case star, dollar, idea, computer, robot, red, yellow, green, blue, purple
+
+    var id: String { rawValue }
+
+    var name: String {
+        switch self {
+        case .star: return "Hvězdička"
+        case .dollar: return "Peníze"
+        case .idea: return "Nápad"
+        case .computer: return "Počítač"
+        case .robot: return "Robot"
+        case .red: return "Červená"
+        case .yellow: return "Žlutá"
+        case .green: return "Zelená"
+        case .blue: return "Modrá"
+        case .purple: return "Fialová"
+        }
+    }
+
+    /// Značky v pořadí aplikace, bez opakování a neznámých (z novější verze).
+    static func ordered(_ raw: [String]) -> [Mark] {
+        let set = Set(raw)
+        return allCases.filter { set.contains($0.rawValue) }
+    }
+}
+
+/// Co o nahrávce ví Mac kromě zvuku: název, poznámky a značky.
+struct RecordingMeta: Codable, Hashable, Sendable {
+    var title: String?
+    var notes: String
+    var marks: [String]
+}
+
 /// Jedna uložená nahrávka. Zvuk je `<id>.m4a`, popis `<id>.json` vedle něj.
 struct Recording: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
@@ -10,53 +45,75 @@ struct Recording: Codable, Identifiable, Hashable, Sendable {
     var size: Int64
     var sha256: String
     var title: String?
-    var starred: Bool
+    var marks: [Mark]
+    var notes: String
     /// Kontrolní součet verze, kterou má Mac. Jiný než `sha256` = tahle verze na Mac ještě nedorazila
     /// (nová nahrávka, nebo donahraná).
     var uploadedSHA: String?
-    /// Název, pod kterým ji má Mac.
-    var remoteTitle: String?
+    /// Název, poznámky a značky, jak je má Mac. Nil = neví se (po donahrání), pošlou se znovu.
+    var remoteMeta: RecordingMeta?
     /// Jméno souboru na Macu.
     var remoteName: String?
     var uploadedAt: Date?
 
     init(id: UUID, created: Date, duration: TimeInterval, size: Int64, sha256: String, title: String? = nil,
-         starred: Bool = false, uploadedSHA: String? = nil, remoteTitle: String? = nil, remoteName: String? = nil,
-         uploadedAt: Date? = nil) {
+         marks: [Mark] = [], notes: String = "", uploadedSHA: String? = nil, remoteMeta: RecordingMeta? = nil,
+         remoteName: String? = nil, uploadedAt: Date? = nil) {
         self.id = id
         self.created = created
         self.duration = duration
         self.size = size
         self.sha256 = sha256
         self.title = title
-        self.starred = starred
+        self.marks = marks
+        self.notes = notes
         self.uploadedSHA = uploadedSHA
-        self.remoteTitle = remoteTitle
+        self.remoteMeta = remoteMeta
         self.remoteName = remoteName
         self.uploadedAt = uploadedAt
     }
 
+    /// Klíče ze starších verzí aplikace.
+    private enum LegacyKeys: String, CodingKey {
+        case starred, remoteTitle
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         created = try c.decode(Date.self, forKey: .created)
         duration = try c.decode(TimeInterval.self, forKey: .duration)
         size = try c.decode(Int64.self, forKey: .size)
         sha256 = try c.decode(String.self, forKey: .sha256)
         title = try c.decodeIfPresent(String.self, forKey: .title)
-        starred = try c.decodeIfPresent(Bool.self, forKey: .starred) ?? false
-        remoteTitle = try c.decodeIfPresent(String.self, forKey: .remoteTitle)
+        if let raw = try? c.decodeIfPresent([String].self, forKey: .marks) {
+            marks = Mark.ordered(raw)
+        } else {
+            marks = (try? legacy.decodeIfPresent(Bool.self, forKey: .starred)) == true ? [.star] : []
+        }
+        notes = (try? c.decodeIfPresent(String.self, forKey: .notes)) ?? ""
         remoteName = try c.decodeIfPresent(String.self, forKey: .remoteName)
         uploadedAt = try c.decodeIfPresent(Date.self, forKey: .uploadedAt)
         // Nahrávky z první verze aplikace znaly jen čas nahrání.
         uploadedSHA = try c.decodeIfPresent(String.self, forKey: .uploadedSHA) ?? (uploadedAt != nil ? sha256 : nil)
+        if let meta = try? c.decodeIfPresent(RecordingMeta.self, forKey: .remoteMeta) {
+            remoteMeta = meta
+        } else if uploadedSHA != nil {
+            // Dřívější verze posílaly na Mac jen název.
+            remoteMeta = RecordingMeta(title: try? legacy.decodeIfPresent(String.self, forKey: .remoteTitle), notes: "", marks: [])
+        } else {
+            remoteMeta = nil
+        }
     }
+
+    var meta: RecordingMeta { RecordingMeta(title: title, notes: notes, marks: marks.map(\.rawValue)) }
 
     /// Tahle verze zvuku ještě není na Macu.
     var needsUpload: Bool { uploadedSHA != sha256 }
-    /// Zvuk na Macu je, ale pod starým názvem.
-    var needsRename: Bool { !needsUpload && (remoteTitle ?? "") != (title ?? "") }
-    var needsSync: Bool { needsUpload || needsRename }
+    /// Zvuk na Macu je, ale název, poznámky nebo značky jsou jiné.
+    var needsMetaSync: Bool { !needsUpload && remoteMeta != meta }
+    var needsSync: Bool { needsUpload || needsMetaSync }
     var isOnMac: Bool { !needsUpload }
 }
 
@@ -146,23 +203,32 @@ final class Library {
         update(id) { $0.title = title.cleanedTitle }
     }
 
-    func toggleStar(_ id: UUID) {
-        update(id) { $0.starred.toggle() }
+    func toggleMark(_ id: UUID, _ mark: Mark) {
+        update(id) { recording in
+            var set = Set(recording.marks)
+            if set.contains(mark) { set.remove(mark) } else { set.insert(mark) }
+            recording.marks = Mark.allCases.filter(set.contains)
+        }
+    }
+
+    func setNotes(_ id: UUID, _ notes: String) {
+        update(id) { $0.notes = notes }
     }
 
     /// Mac potvrdil verzi `sha256` pod názvem `title`. Když se mezitím nahrávka změnila, zůstane čekat dál.
-    func markUploaded(_ id: UUID, sha256: String, title: String?, remoteName: String?) {
+    /// U nové nahrávky má Mac jen název; u nahrazené si nechal dřívější poznámky a značky, ty se pošlou znovu.
+    func markUploaded(_ id: UUID, sha256: String, title: String?, remoteName: String?, isNew: Bool) {
         update(id) {
             $0.uploadedSHA = sha256
-            $0.remoteTitle = title
+            $0.remoteMeta = isNew ? RecordingMeta(title: title, notes: "", marks: []) : nil
             $0.remoteName = remoteName
             $0.uploadedAt = Date()
         }
     }
 
-    func markRenamed(_ id: UUID, title: String?, remoteName: String?) {
+    func markMetaSynced(_ id: UUID, meta: RecordingMeta, remoteName: String?) {
         update(id) {
-            $0.remoteTitle = title
+            $0.remoteMeta = meta
             $0.remoteName = remoteName
         }
     }

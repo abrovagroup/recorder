@@ -62,8 +62,15 @@ final class AppModel {
         sync.kick()
     }
 
-    func toggleStar(_ recording: Recording) {
-        library.toggleStar(recording.id)
+    func toggleMark(_ recording: Recording, _ mark: Mark) {
+        library.toggleMark(recording.id, mark)
+        sync.kick()
+    }
+
+    /// Poznámky se ukládají průběžně při psaní; na Mac se pošlou, až psaní skončí (`send`).
+    func setNotes(_ id: UUID, _ notes: String, send: Bool) {
+        library.setNotes(id, notes)
+        if send { sync.kick() }
     }
 
     func delete(_ recording: Recording) {

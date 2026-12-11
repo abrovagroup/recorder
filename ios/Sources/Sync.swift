@@ -137,8 +137,9 @@ final class Sync {
                     try await upload(current, client: client, host: host)
                 } else {
                     do {
-                        let name = try await client.rename(id: id, title: current.title, host: host)
-                        library.markRenamed(id, title: current.title, remoteName: name)
+                        let meta = current.meta
+                        let name = try await client.updateMeta(id: id, meta: meta, host: host)
+                        library.markMetaSynced(id, meta: meta, remoteName: name)
                     } catch MacClientError.rejected(404, _) {
                         // Mac ji nezná (nový rejstřík na Macu): pošle se celá.
                         library.forgetUpload(id)
@@ -171,7 +172,7 @@ final class Sync {
                 return scheduleRetry()
             }
         }
-        // Během nahrávání mohlo něco přibýt (přejmenování, donahrání).
+        // Během nahrávání mohlo něco přibýt (přejmenování, poznámky, donahrání).
         if library.pending.contains(where: { failures[$0.id] == nil }) { again = true }
     }
 
@@ -181,12 +182,12 @@ final class Sync {
         defer { progress[id] = nil }
         let meta = UploadMeta(id: id, created: recording.created, duration: recording.duration,
                               sha256: recording.sha256, title: recording.title)
-        let name = try await client.upload(file: library.audioURL(for: id), meta: meta, host: host) { value in
+        let result = try await client.upload(file: library.audioURL(for: id), meta: meta, host: host) { value in
             Task { @MainActor [weak self] in
                 if self?.progress[id] != nil { self?.progress[id] = value }
             }
         }
-        library.markUploaded(id, sha256: meta.sha256, title: meta.title, remoteName: name)
+        library.markUploaded(id, sha256: meta.sha256, title: meta.title, remoteName: result.file, isNew: result.isNew)
     }
 
     /// Další pokus za 5 s, pak čím dál později, nejvýš po 5 minutách.

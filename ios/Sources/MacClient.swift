@@ -17,6 +17,13 @@ enum MacClientError: LocalizedError, Equatable {
     }
 }
 
+struct UploadResult: Sendable {
+    /// Jméno souboru na Macu.
+    let file: String
+    /// Mac ji dosud neměl (201). Jinak nahradil obsah té, kterou už má, nebo tuhle verzi už měl.
+    let isNew: Bool
+}
+
 struct UploadMeta: Sendable {
     let id: UUID
     let created: Date
@@ -97,9 +104,9 @@ final class MacClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         return nil
     }
 
-    /// Nahraje soubor. Vrací jméno souboru, pod kterým ho Mac uložil.
+    /// Nahraje soubor. Vrací jméno souboru, pod kterým ho Mac uložil, a jestli je pro Mac nový.
     func upload(file: URL, meta: UploadMeta, host: String,
-                progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+                progress: @escaping @Sendable (Double) -> Void) async throws -> UploadResult {
         var request = request(host: host, path: "/v1/recordings/\(meta.id.uuidString)", method: "PUT", timeout: 60)
         request.setValue("audio/mp4", forHTTPHeaderField: "Content-Type")
         request.setValue(meta.sha256, forHTTPHeaderField: "X-Recorder-SHA256")
@@ -110,14 +117,16 @@ final class MacClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         let (data, response) = try await session.upload(for: request, fromFile: file, delegate: delegate)
         let json = try check(data: data, response: response)
         guard let name = json["file"] as? String else { throw MacClientError.badResponse }
-        return name
+        return UploadResult(file: name, isNew: (response as? HTTPURLResponse)?.statusCode == 201)
     }
 
-    /// Přejmenuje nahrávku na Macu. Vrací nové jméno souboru; 404 = Mac ji nezná.
-    func rename(id: UUID, title: String?, host: String) async throws -> String {
+    /// Pošle na Mac název, poznámky a značky (Mac podle názvu přejmenuje soubor).
+    /// Vrací jméno souboru; 404 = Mac nahrávku nezná.
+    func updateMeta(id: UUID, meta: RecordingMeta, host: String) async throws -> String {
         var request = request(host: host, path: "/v1/recordings/\(id.uuidString)", method: "PATCH", timeout: 20)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["title": title ?? ""])
+        let body: [String: Any] = ["title": meta.title ?? "", "notes": meta.notes, "marks": meta.marks]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await session.data(for: request)
         let json = try check(data: data, response: response)
         guard let name = json["file"] as? String else { throw MacClientError.badResponse }
