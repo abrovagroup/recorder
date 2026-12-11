@@ -49,6 +49,10 @@ Synchronizace mezi telefony:
 - Klíč (256 bitů) a certifikát vznikají při prvním `mac/install.sh` v `~/Library/Application Support/Recorder` (jen pro vlastníka). V repozitáři ani v sestaveních z GitHubu nejsou: do iPhonu se vkládají při podpisu na tomto Macu, do Androidu odkazem `recorder://setup?c=…` ze stránky, kterou nabízí jen tento Mac v Tailscale.
 - Aplikace přijme jen server s přesně tímto certifikátem (otisk SHA-256), server přijme jen požadavky s klíčem. Klíč je jiný než u MM CLI a k shellu Macu nepustí, umí jen ukládat a přejmenovávat nahrávky.
 - `.dev/Recorder.ipa` obsahuje klíč, nikam ho neposílat.
+- Android přijme odkaz `recorder://setup` (může ho otevřít kterákoli aplikace nebo web) až po potvrzení v aplikaci; přepojení na jiný Mac ukáže varování. Spojení s Macem ani nahrávky nejdou do zálohy Google ani na nový telefon.
+- Instalační stránky (`install-ota.sh`, `install-link.sh`) běží jen v Tailscale, nabízejí jen složku s náhodnou cestou a po stažení se vypnou.
+- Server přijme nejvýš 8 spojení z jedné adresy (64 celkem), na hlavičku čeká 10 s, špatný klíč zapíše nejvýš jednou za minutu.
+- Oba telefony mají stejný klíč. Při ztrátě telefonu: smazat `~/Library/Application Support/Recorder/config.json` (a `cert.pem`, `identity.p12`), spustit `mac/install.sh` (vytvoří nový klíč a certifikát) a znovu nainstalovat aplikaci do zbývajícího telefonu.
 
 ## Instalace na Mac
 
