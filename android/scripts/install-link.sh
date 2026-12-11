@@ -10,7 +10,7 @@
 #   OTA_PORT=8463 android/scripts/install-link.sh       jiný port (výchozí 8462)
 set -eu
 cd "$(dirname "$0")/../.."
-SUPPORT="$HOME/Library/Application Support/Recorder"
+. android/scripts/common.sh
 PORT=${OTA_PORT:-8462}
 LPORT=$((PORT + 330))
 
@@ -35,45 +35,17 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# 1) APK
-APK=${1:-}
-if [ -z "$APK" ]; then
-  for RUN in $(gh run list --workflow Android --limit 10 --json databaseId,conclusion --jq '.[] | select(.conclusion == "success") | .databaseId'); do
-    if gh run download "$RUN" -n recorder-android -D "$WORK/download" >/dev/null 2>&1; then
-      APK="$WORK/download/Recorder.apk"
-      echo "Sestavení z běhu $RUN"
-      break
-    fi
-  done
-  [ -n "$APK" ] && [ -f "$APK" ] || { echo "Na GitHubu zatím není hotové sestavení pro Android."; exit 1; }
+# 1) APK, přepodepsané trvalým klíčem (stejně jako install-usb.sh, aby šly aktualizace přes sebe).
+if [ -n "${1:-}" ]; then
+  cp "$1" "$WORK/unsigned.apk"
+else
+  download_apk "$WORK/download"
+  mv "$WORK/download/Recorder.apk" "$WORK/unsigned.apk"
 fi
-cp "$APK" "$DIR/Recorder.apk"
+resign_apk "$WORK/unsigned.apk" "$DIR/Recorder.apk"
 
 # 2) Spojení: klíč, otisk certifikátu serveru a adresy, na kterých je tento Mac vidět (jako u iPhonu).
-TOKEN_MAC=$(plutil -extract token raw -o - "$SUPPORT/config.json")
-PORT_MAC=$(plutil -extract port raw -o - "$SUPPORT/config.json")
-PIN=$(openssl x509 -in "$SUPPORT/cert.pem" -outform der | shasum -a 256 | cut -d' ' -f1)
-NAME=${REC_NAME:-$(scutil --get ComputerName 2>/dev/null || echo Mac)}
-HOSTS=""
-add_host() {
-  [ -n "$1" ] || return 0
-  case " $HOSTS " in *" $1 "*) ;; *) HOSTS="$HOSTS $1" ;; esac
-}
-for IF in $(ifconfig -l); do
-  case $IF in en*) add_host "$(ipconfig getifaddr "$IF" 2>/dev/null || true)" ;; esac
-done
-LOCAL=$(scutil --get LocalHostName 2>/dev/null || true)
-[ -n "$LOCAL" ] && add_host "$LOCAL.local"
-add_host "$(tailscale ip -4 2>/dev/null | head -1 || true)"
-add_host "$DNS"
-SETUP=$(python3 -I - "$NAME" "$PORT_MAC" "$TOKEN_MAC" "$PIN" $HOSTS <<'EOF'
-import base64, json, sys
-name, port, token, pin, *hosts = sys.argv[1:]
-data = json.dumps({"name": name, "port": int(port), "token": token, "pin": pin, "hosts": hosts}, ensure_ascii=False)
-print("recorder://setup?c=" + base64.urlsafe_b64encode(data.encode()).decode().rstrip("="))
-EOF
-)
-echo "Mac: $NAME, port $PORT_MAC, adresy:$HOSTS"
+SETUP=$(setup_link)
 
 sips -z 192 192 ios/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png --out "$DIR/icon.png" >/dev/null
 

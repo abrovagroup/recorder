@@ -71,15 +71,20 @@ Odkaz z `install-ota.sh` se otevře v Safari v iPhonu → **Nainstalovat** → *
 
 ## Aplikace pro Android
 
-Sestavuje se v GitHub Actions (workflow `Android`, ubuntu, při změně v `android/`), výsledek je artefakt `recorder-android` s `Recorder.apk`. Do telefonu:
+Sestavuje se v GitHub Actions (workflow `Android`, ubuntu, při změně v `android/`), výsledek je artefakt `recorder-android` s `Recorder.apk`. Oba instalační skripty ho stáhnou a přepodepíšou trvalým klíčem z tohoto Macu (Android SDK v `~/Library/Android/sdk` a Java z Homebrew), takže každá další verze jde nainstalovat přes předchozí a nahrávky v telefonu zůstanou.
 
 ```sh
-android/scripts/install-link.sh   # stáhne poslední APK a vypíše odkaz https://…ts.net:8462/…/ (jen v Tailscale)
+android/scripts/install-usb.sh    # kabelem: nainstaluje přes adb a rovnou propojí s Macem
+android/scripts/install-link.sh   # bez kabelu: vypíše odkaz https://…ts.net:8462/…/ (jen v Tailscale)
 ```
 
-Na stránce v telefonu: **1. Stáhnout aplikaci** (Android se zeptá na povolení instalace z prohlížeče), po instalaci **2. Propojit s Macem**. Bez propojení aplikace nahrává normálně, jen nic neposílá. Propojení jde kdykoli zopakovat (nový klíč, nové adresy Macu).
+**Kabelem**: v telefonu zapnout Možnosti pro vývojáře (7× klepnout na verzi systému v O telefonu), v nich **Ladění USB** a u Xiaomi i **Instalace přes USB** (chce Mi účet). Při prvním připojení potvrdit „Povolit ladění USB?“ a při instalaci dotaz Xiaomi, jinak instalace skončí `INSTALL_FAILED_USER_RESTRICTED`. Když dotaz uteče, jde APK poslat do telefonu (`adb push … /sdcard/Download/`) a nainstalovat ze Správce souborů.
 
-Trvalý podpisový klíč je v `~/Library/Application Support/Recorder/android-release.p12` (heslo vedle v `android-release.pass`). **Zálohuj ho**: aktualizace jde nainstalovat přes starou verzi jen se stejným klíčem, jinak je potřeba aplikaci odinstalovat i s nahrávkami. Dokud klíč není v GitHub secrets `ANDROID_KEYSTORE_B64` a `ANDROID_KEYSTORE_PASSWORD`, CI podepisuje dočasným ladicím klíčem, který se mezi sestaveními mění.
+**Odkazem**: na stránce v telefonu **1. Stáhnout aplikaci** (Android se zeptá na povolení instalace z prohlížeče), po instalaci **2. Propojit s Macem**. Bez propojení aplikace nahrává normálně, jen nic neposílá. Propojení jde kdykoli zopakovat (nový klíč, nové adresy Macu).
+
+Mimo síť, ve které je Mac, posílá telefon nahrávky jen přes Tailscale; bez něj počkají v telefonu.
+
+Trvalý podpisový klíč je v `~/Library/Application Support/Recorder/android-release.p12` (heslo vedle v `android-release.pass`). **Zálohuj ho**: bez něj nová verze nepůjde nainstalovat přes starou a aplikaci by bylo potřeba odinstalovat i s nahrávkami. GitHub sám podepisuje dočasným ladicím klíčem (dokud klíč není v secrets `ANDROID_KEYSTORE_B64` a `ANDROID_KEYSTORE_PASSWORD`), proto se instaluje jen přes skripty výše.
 
 ## Zkouška bez telefonu
 
